@@ -295,6 +295,22 @@ static std::vector<EdgeSignal> trigSignals;
 static int nCounter = 0;
 double counter_code(int seg, void *) { return seg == 1 ? (nCounter++, 0.0003) : FINISHED; }
 
+// Clock: a handler that sets the local clock back by 1 ms (ttCurrentTime(newTime))
+double clock_sync_code(int seg, void *) {
+  if (seg > 1) return FINISHED;
+  ttCurrentTime(ttCurrentTime() - 0.001);
+  return 0.0001;
+}
+
+// DVS: a handler that toggles the CPU speed between full and half
+static int nDvs = 0;
+double dvs_code(int seg, void *) {
+  if (seg > 1) return FINISHED;
+  // ttSetKernelParameter("cpuscaling", v) (not part of the C++ kernel API)
+  rtsys->cpuScaling = (++nDvs % 2) ? 0.5 : 1.0;
+  return 0.0001;
+}
+
 static void createLogs(const char *task) {
   ttCreateLog(task, 1, "resp", 2000);
   ttCreateLog(task, 2, "rel", 2000);
@@ -416,6 +432,21 @@ static bool initPhase2() {
     ttCreateHandler("counter", 2, counter_code);
     ttAttachTriggerHandler(2, "counter", 0.005);
     createLogs("pid_task");
+  } else if (scenario == "clock_slow" || scenario == "clock_fast" || scenario == "clock_sync") {
+    // servo1 on a kernel whose clock has an offset and drifts
+    ttInitKernel(prioFP);
+    ttCreatePeriodicTask("pid_task", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));
+    createLogs("pid_task");
+    if (scenario == "clock_sync") {
+      ttCreateHandler("sync", 1, clock_sync_code);
+      ttCreatePeriodicTimer("sync_timer", 0.05, 0.05, "sync");
+    }
+  } else if (scenario == "dvs") {
+    ttInitKernel(prioFP);
+    ttCreatePeriodicTask("pid_task", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));
+    createLogs("pid_task");
+    ttCreateHandler("dvs", 1, dvs_code);
+    ttCreatePeriodicTimer("dvs_timer", 0.0507, 0.1, "dvs");
   } else if (scenario == "cbs_soft" || scenario == "cbs_hard") {
     // examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
     // plus a PID controller in a fourth server that sometimes overruns its budget
@@ -579,6 +610,10 @@ int main(int argc, char **argv) {
     trigSignals.push_back(s2);
   }
   rtsys->nbrOfTriggers = ntrig;
+  // Block mask: clock offset and drift ([offset drift], drift relative to 1)
+  if (scenario == "clock_slow") { rtsys->clockOffset = 0.0013; rtsys->clockDrift = -0.01 + 1.0; }
+  if (scenario == "clock_fast") { rtsys->clockOffset = 0.0; rtsys->clockDrift = 0.01 + 1.0; }
+  if (scenario == "clock_sync") { rtsys->clockOffset = 0.0; rtsys->clockDrift = 0.02 + 1.0; }
   void *trigMem = calloc(ntrig + 1, sizeof(Trigger));
   rtsys->triggers = new (trigMem) Trigger[ntrig];
   rtsys->oldtriggerinputs = new double[ntrig + 1]();
@@ -597,10 +632,12 @@ int main(int argc, char **argv) {
   for (int i = 0; i < nplants; i++) printf(",u%d", i + 1);
   printf(",sched\n");
   // runKernel at t, as mdlOutputs, and print one trace row
+  // (The kernel runs when t >= nextHit, comparing simulation times. mdlOutputs
+  // compares (time - offset)/drift instead, which only differs by rounding.)
   auto kernelStep = [&](double t) -> bool {
     double timestep = runKernel(t);
     if (rtsys->error) { fprintf(stderr, "kernel error at %g: %s\n", t, errbuf); return false; }
-    rtsys->nextHit = t + timestep;
+    rtsys->nextHit = (rtsys->time + timestep - rtsys->clockOffset) / rtsys->clockDrift;
     printf("%.17g", t);
     for (int i = 0; i < nplants; i++) printf(",%.17g", rtsys->outputs[i]);
     scheduleValues(sched);
@@ -612,7 +649,7 @@ int main(int argc, char **argv) {
   while (t <= stop) {
     rtsys->inputs[0] = reference(t);
     for (int i = 0; i < nplants; i++) rtsys->inputs[i + 1] = plants[i].y;
-    rtsys->time = t;
+    rtsys->time = t * rtsys->clockDrift + rtsys->clockOffset;  // local clock, as in mdlOutputs
     if (t >= rtsys->nextHit && !kernelStep(t)) return 1;
     // Trigger part of mdlZeroCrossings: an invoked idle handler makes the
     // kernel run again at once (nextHit = now)

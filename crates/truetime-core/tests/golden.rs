@@ -91,13 +91,13 @@ fn cosimulate_triggers(
             k.set_input(i + 2, p.output()[0]);
         }
         let step = |k: &mut Kernel, recs: &mut Vec<EventRecord>| {
-            let dt = k.run(t).expect("simulation");
+            k.run(t).expect("simulation");
             recs.push(EventRecord {
                 time: t,
                 outputs: k.outputs().to_vec(),
                 schedule: k.schedule_values(),
             });
-            t + dt
+            k.next_hit()
         };
         if t >= next_hit {
             next_hit = step(k, &mut recs);
@@ -790,6 +790,51 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
             k.attach_trigger_handler(2, "counter", 0.005);
             create_logs(k, "pid_task");
         }
+        "clock_slow" | "clock_fast" | "clock_sync" => {
+            // servo1 on a kernel whose clock has an offset and drifts
+            match scenario {
+                "clock_slow" => k.set_clock(0.0013, -0.01),
+                "clock_fast" => k.set_clock(0.0, 0.01),
+                _ => k.set_clock(0.0, 0.02),
+            }
+            k.create_periodic_task("pid_task", 0.0, 0.006, pid_code1(Pid::new(0.006, 2, 1)));
+            create_logs(k, "pid_task");
+            if scenario == "clock_sync" {
+                // sets the local clock back by 1 ms every 50 ms
+                k.create_handler(
+                    "sync",
+                    1.0,
+                    Box::new(|k: &mut Kernel, seg| {
+                        if seg > 1 {
+                            return FINISHED;
+                        }
+                        let now = k.current_time();
+                        k.set_current_time(now - 0.001);
+                        0.0001
+                    }),
+                );
+                k.create_periodic_timer("sync_timer", 0.05, 0.05, "sync");
+            }
+        }
+        "dvs" => {
+            k.create_periodic_task("pid_task", 0.0, 0.006, pid_code1(Pid::new(0.006, 2, 1)));
+            create_logs(k, "pid_task");
+            // toggles the CPU speed between half and full every 100 ms
+            let mut n = 0;
+            k.create_handler(
+                "dvs",
+                1.0,
+                Box::new(move |k: &mut Kernel, seg| {
+                    if seg > 1 {
+                        return FINISHED;
+                    }
+                    n += 1;
+                    k.set_cpu_scaling(if n % 2 == 1 { 0.5 } else { 1.0 });
+                    0.0001
+                }),
+            );
+            k.create_periodic_timer("dvs_timer", 0.0507, 0.1, "dvs");
+        }
         _ => panic!("unknown scenario {scenario}"),
     }
 }
@@ -1128,4 +1173,22 @@ fn golden_user_hooks() {
 #[test]
 fn golden_external_triggers() {
     run_and_compare("trigger");
+}
+
+// Phase 2: clock offset and drift
+#[test]
+fn golden_clock_slow() {
+    run_and_compare("clock_slow");
+}
+#[test]
+fn golden_clock_fast() {
+    run_and_compare("clock_fast");
+}
+#[test]
+fn golden_clock_sync() {
+    run_and_compare("clock_sync");
+}
+#[test]
+fn golden_cpu_scaling_from_handler() {
+    run_and_compare("dvs");
 }

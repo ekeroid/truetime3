@@ -80,6 +80,10 @@ maps every `tt*` primitive to its new name.
   source to `k.trigger(i)` and attach a handler with `attach_trigger_handler`. Sources
   that announce their jumps (`tt.piecewise`, `tt.step`, `tt.square_wave`, kernel outputs)
   trigger at the exact edge time; other signals are sampled at the simulation instants
+- Clock offset and drift (`Kernel(..., clock_offset=, clock_drift=)`), and setting the
+  clock from a task with `k.current_time(new_time)`. Timers, periods and deadlines follow
+  the kernel's local clock, while logs and schedule traces stay in simulation time. Drivers
+  should advance to `k.next_hit` (the Python `Simulation` does)
 
 A blocking call ends the code segment, as in TrueTime: the task resumes with the next
 segment (or the next `yield`) once it is woken.
@@ -88,7 +92,7 @@ segment (or the next `yield`) once it is woken.
 
 `tools/oracle` compiles the **unmodified TrueTime 2.0 kernel sources** against a small MEX
 shim, so no MATLAB is needed. It runs the servo and threeservos examples, and servo
-loops built around the Phase 2 primitives, in 22 scenarios:
+loops built around the Phase 2 primitives, in 26 scenarios:
 
 - FP, DM and EDF scheduling
 - `sleep_until` loops
@@ -108,6 +112,9 @@ loops built around the Phase 2 primitives, in 22 scenarios:
 - two jobs served by a TBS next to a control loop: `tbs`
 - user hooks that replace, extend or skip the default hooks: `hooks`
 - two external trigger inputs (both edges, and a minimum interval): `trigger`
+- a control loop on a slow clock with an offset, a fast clock, and a drifting clock that a
+  handler sets back with `ttCurrentTime(newTime)`: `clock_slow`, `clock_fast`, `clock_sync`
+- CPU speed changes from a handler (`cpuscaling`, as for DVS): `dvs`
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
 event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
@@ -169,6 +176,13 @@ golden tests use that mode.
     so the first edge of a trigger with a minimum interval is compared with an undefined
     time. The oracle zero-fills it, so in compatibility mode edges are ignored until the
     minimum interval has passed since t = 0. TrueTime 3 always accepts the first edge.
+11. **Execution time on a drifting clock.** Segments execute in simulation time (the
+    kernel counts down the elapsed simulation time), but the next kernel invocation is
+    computed as if the remaining execution time were local time,
+    `nextHit = (time + timestep - offset) / drift`. With a slow clock every segment ends
+    late (by 1 % at a drift of -0.01); with a fast clock the kernel is invoked again and
+    again before the segment ends, and the segment ends about 1e-13 s early. TrueTime 3
+    converts only timer wake-ups to simulation time.
 
 Some simplifications of TrueTime 2.0 are kept as they are, since they are design choices
 rather than defects: priority inheritance is not transitive; `exit_monitor` drops all

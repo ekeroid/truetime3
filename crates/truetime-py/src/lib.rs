@@ -395,8 +395,23 @@ impl KernelCore {
 
     // ---------------- real-time primitives ----------------
 
-    fn current_time(&self) -> f64 {
-        self.k().current_time()
+    /// `ttCurrentTime()`, or with `new_time` `ttCurrentTime(newTime)`: set the
+    /// kernel clock and return the previous time.
+    #[pyo3(signature = (new_time=None))]
+    fn current_time(&self, new_time: Option<f64>) -> f64 {
+        match new_time {
+            Some(t) => self.k().set_current_time(t),
+            None => self.k().current_time(),
+        }
+    }
+    /// Clock offset and drift: local time = t * (1 + drift) + offset.
+    fn set_clock(&self, offset: f64, drift: f64) {
+        self.k().set_clock(offset, drift);
+    }
+    /// Simulation time at which the kernel must run next.
+    #[getter]
+    fn next_hit(&self) -> f64 {
+        self.k().next_hit()
     }
     fn analog_in(&self, ch: usize) -> PyResult<f64> {
         let v = self.k().analog_in(ch);

@@ -206,13 +206,13 @@ pub fn cosimulate<P: Plant>(
                 ch += 1;
             }
         }
-        let dt = kernel.run(t)?;
+        kernel.run(t)?;
         records.push(EventRecord {
             time: t,
             outputs: kernel.outputs().to_vec(),
             schedule: kernel.schedule_values(),
         });
-        let tn = t + dt;
+        let tn = kernel.next_hit();
         if tn > stop + 1e-9 {
             break;
         }

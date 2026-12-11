@@ -311,8 +311,8 @@ class Simulation:
             # 2. run kernels that are due
             for k in self.kernels:
                 if t >= next_hit[id(k)]:
-                    dt = k.run(t)
-                    next_hit[id(k)] = t + dt
+                    k.run(t)
+                    next_hit[id(k)] = k.next_hit
                     events[k.name].append(KernelEvent(t, list(k.outputs), k.schedule_values()))
             # 2b. trigger inputs (as mdlZeroCrossings): an edge that invokes an
             # idle handler makes the kernel run again now
@@ -322,8 +322,8 @@ class Simulation:
                     if d.owner is k:
                         vals[d.index - 1] = self._value(s, t, cache)
                 if k.update_triggers(t, vals):
-                    dt = k.run(t)
-                    next_hit[id(k)] = t + dt
+                    k.run(t)
+                    next_hit[id(k)] = k.next_hit
                     events[k.name].append(KernelEvent(t, list(k.outputs), k.schedule_values()))
             # 3. plant inputs (held until next instant)
             for s, d in to_plant:

@@ -21,6 +21,7 @@ holds the new code to the golden traces before any new features are added.
 - User hooks (`ttAttachHook`) and external triggers (rising and falling edges into handlers)
   (done: `hooks`, `trigger`)
 - Clock offset and drift, `ttCurrentTime(new)`, and CPU scaling and DVS from tasks
+  (done: `clock_slow`, `clock_fast`, `clock_sync`, `dvs`)
 - Oracle scenarios: `examples/advanced_demos`
 
 ## Phase 3: networks (ttnetwork.cpp, ttwnetwork.cpp)

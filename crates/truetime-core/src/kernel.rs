@@ -345,7 +345,8 @@ struct Tbs {
     tbs_timer: usize,
 }
 
-/// One schedule-trace entry: at `time`, process `proc` entered `state`.
+/// One schedule-trace entry: at simulation time `time`, process `proc`
+/// entered `state`.
 #[derive(Clone, Debug)]
 pub struct TraceEvent {
     pub time: f64,
@@ -357,8 +358,16 @@ pub struct TraceEvent {
 pub struct Kernel {
     pub name: String,
     policy: Policy,
+    /// Local time of the kernel clock (`rtsys->time`).
     time: f64,
     prev_hit: f64,
+    /// Local time = simulation time * clock_drift + clock_offset.
+    clock_offset: f64,
+    clock_drift: f64,
+    /// Simulation time of the next invocation (`rtsys->nextHit`).
+    next_hit: f64,
+    /// Simulation time of the current invocation.
+    sim_time: f64,
     init_phase: bool,
     error: Option<String>,
 
@@ -424,6 +433,10 @@ impl Kernel {
             policy,
             time: 0.0,
             prev_hit: 0.0,
+            clock_offset: 0.0,
+            clock_drift: 1.0,
+            next_hit: 0.0,
+            sim_time: 0.0,
             init_phase: true,
             error: None,
             inputs: vec![0.0; n_inputs],
@@ -574,22 +587,60 @@ impl Kernel {
             .collect()
     }
 
-    /// Run the kernel at time `t` (the original `runKernel`). Returns the
-    /// time until the kernel must be invoked again.
+    /// Run the kernel at simulation time `t` (the original `runKernel`).
+    /// Returns the time until the kernel must be invoked again, on the
+    /// kernel's clock; [`Kernel::next_hit`] gives the simulation time of
+    /// that invocation. Without clock offset or drift it is `t` plus the
+    /// returned value.
     pub fn run(&mut self, t: f64) -> Result<f64, String> {
         if self.init_phase {
             self.init_phase = false;
             self.last_states = self.procs.iter().map(|p| p.state).collect();
         }
-        self.time = t;
-        let r = self.run_kernel(t);
+        self.sim_time = t;
+        self.time = self.local_time(t);
+        let (timestep, timer_step, exec_step) = self.run_kernel(t);
         if let Some(e) = self.error.take() {
             return Err(e);
         }
+        let to_sim = |k: &Kernel, step: f64| (k.time + step - k.clock_offset) / k.clock_drift;
+        self.next_hit = if self.compat_tt2 {
+            to_sim(self, timestep)
+        } else {
+            // FIX: execution time is counted down in simulation time, but
+            // TrueTime 2.0 converts the remaining execution time as if it were
+            // local time. With a slow clock segments end late; with a fast one
+            // the kernel is invoked repeatedly before the segment ends.
+            to_sim(self, timer_step).min(t + exec_step)
+        };
         if self.trace_enabled {
             self.record_trace();
         }
-        Ok(r)
+        Ok(timestep)
+    }
+
+    /// Simulation time at which the kernel must run next (after [`Kernel::run`]
+    /// or [`Kernel::update_triggers`]).
+    pub fn next_hit(&self) -> f64 {
+        self.next_hit
+    }
+
+    /// Clock offset and drift (block mask parameters): the local time is
+    /// `t * (1 + drift) + offset` at simulation time `t`. Timers, periods,
+    /// deadlines and `current_time` use local time; execution times and logs
+    /// use simulation time.
+    pub fn set_clock(&mut self, offset: f64, drift: f64) {
+        self.clock_offset = offset;
+        self.clock_drift = drift + 1.0;
+    }
+
+    fn local_time(&self, t: f64) -> f64 {
+        t * self.clock_drift + self.clock_offset
+    }
+
+    /// Simulation time of the current local time (`simtime2time`), used by logs.
+    fn log_time(&self) -> f64 {
+        (self.time - self.clock_offset) / self.clock_drift
     }
 
     fn record_trace(&mut self) {
@@ -598,12 +649,15 @@ impl Kernel {
         for (i, p) in self.procs.iter().enumerate() {
             if p.state != self.last_states[i] {
                 self.trace.push(TraceEvent {
-                    time: self.time,
+                    time: self.sim_time,
                     proc: i,
                     state: p.state,
                 });
                 self.last_states[i] = p.state;
-            } else if self.trace.is_empty() && self.time == 0.0 && p.state != TaskState::Sleeping {
+            } else if self.trace.is_empty()
+                && self.sim_time == 0.0
+                && p.state != TaskState::Sleeping
+            {
                 self.trace.push(TraceEvent {
                     time: 0.0,
                     proc: i,
@@ -613,11 +667,14 @@ impl Kernel {
         }
     }
 
-    fn run_kernel(&mut self, external_time: f64) -> f64 {
+    /// Returns the timestep and its two parts: until the first node of the
+    /// time queue (local time) and until a running segment ends.
+    fn run_kernel(&mut self, external_time: f64) -> (f64, f64, f64) {
         let mut time_elapsed = external_time - self.prev_hit;
         self.prev_hit = external_time;
 
         let mut timestep = 0.0;
+        let (mut timer_step, mut exec_step) = (MAX_TIMESTEP, f64::INFINITY);
         let mut niter = 0;
 
         while timestep < TIME_RESOLUTION {
@@ -627,7 +684,7 @@ impl Kernel {
                     self,
                     "Fatal kernel error: maximum number of iterations reached!"
                 );
-                return 0.0;
+                return (0.0, 0.0, 0.0);
             }
 
             // For each CPU, count down execution time for the current task
@@ -661,7 +718,7 @@ impl Kernel {
                             "{e}\nIn task ==> '{}', code segment {seg}",
                             self.procs[ti].name
                         ));
-                        return 0.0;
+                        return (0.0, 0.0, 0.0);
                     }
 
                     if self.procs[ti].exec_time < 0.0 {
@@ -679,7 +736,7 @@ impl Kernel {
                                 "Finished task '{}' not in ReadyQ.",
                                 self.procs[ti].name
                             );
-                            return 0.0;
+                            return (0.0, 0.0, 0.0);
                         }
                         self.runnings[i] = None;
                         self.running = None;
@@ -746,7 +803,7 @@ impl Kernel {
                     }
                     Node::Proc(_) => {
                         fail!(self, "Fatal kernel error: interrupt handler in TimeQ!");
-                        return 0.0;
+                        return (0.0, 0.0, 0.0);
                     }
                 }
                 cursor = next.filter(|n| self.list_of(*n) == Some(ListId::TimeQ));
@@ -794,15 +851,18 @@ impl Kernel {
             if let Some(&first) = self.time_q.first() {
                 timestep = self.wakeup_time(first) - self.time;
             }
+            timer_step = timestep;
+            exec_step = f64::INFINITY;
             for i in 0..self.nbr_of_cpus {
                 if let Some(r) = self.runnings[i] {
                     let comp = self.procs[r].exec_time / self.cpu_scaling;
                     timestep = if timestep < comp { timestep } else { comp };
+                    exec_step = exec_step.min(comp);
                 }
             }
             time_elapsed = 0.0;
         }
-        timestep
+        (timestep, timer_step, exec_step)
     }
 
     // ------------------------------------------------------------------
@@ -1003,7 +1063,7 @@ impl Kernel {
     }
 
     fn with_log<F: FnOnce(&mut Log, f64)>(&mut self, p: usize, lt: LogType, f: F) {
-        let now = self.time;
+        let now = self.log_time();
         if let Some(u) = self.procs[p].user_mut() {
             if let Some(log) = &mut u.logs[lt as usize] {
                 f(log, now);
@@ -1102,7 +1162,7 @@ impl Kernel {
     }
 
     fn default_start(&mut self, p: usize) {
-        let now = self.time;
+        let (now, log_now) = (self.time, self.log_time());
         let u = self.procs[p].user_mut().unwrap();
         let (wt, budget) = (u.wcet_timer, u.budget);
         // FIX: TrueTime 2.0 keeps the execution-time bookkeeping of the
@@ -1112,7 +1172,7 @@ impl Kernel {
         // previous one has started, or when a job is preempted) and breaks
         // the execution-time log. We keep it in the task itself.
         u.exec_log_acc = 0.0;
-        u.exec_log_start = now;
+        u.exec_log_start = log_now;
         if let Some(tm) = wt {
             if budget > TIME_RESOLUTION {
                 self.timers[tm].time = now + budget;
@@ -1126,7 +1186,7 @@ impl Kernel {
     }
 
     fn default_suspend(&mut self, p: usize) {
-        let now = self.time;
+        let now = self.log_time();
         let u = self.procs[p].user_mut().unwrap();
         u.exec_log_acc += now - u.exec_log_start;
         u.exec_log_start = now;
@@ -1140,9 +1200,9 @@ impl Kernel {
     }
 
     fn default_resume(&mut self, p: usize) {
-        let now = self.time;
+        let (now, log_now) = (self.time, self.log_time());
         let u = self.procs[p].user_mut().unwrap();
-        u.exec_log_start = now;
+        u.exec_log_start = log_now;
         let (wt, budget) = (u.wcet_timer, u.budget);
         if let Some(tm) = wt {
             if budget > TIME_RESOLUTION {
@@ -1153,7 +1213,7 @@ impl Kernel {
     }
 
     fn default_finish(&mut self, p: usize) {
-        let now = self.time;
+        let now = self.log_time();
         let cs = self.context_switch_time;
         let u = self.procs[p].user_mut().unwrap();
         let (dl, wt) = (u.dl_timer, u.wcet_timer);
@@ -1736,6 +1796,15 @@ impl Kernel {
         } else {
             0.0
         }
+    }
+
+    /// `ttCurrentTime(newTime)`: set the kernel clock to `new_time` (by
+    /// changing its offset). Returns the previous time.
+    pub fn set_current_time(&mut self, new_time: f64) -> f64 {
+        let old = self.time;
+        self.clock_offset = self.clock_offset + new_time - self.time;
+        self.time = new_time;
+        old
     }
 
     /// `ttAnalogIn` (1-based channel).
@@ -2711,7 +2780,7 @@ impl Kernel {
     /// Edges invoke the attached handlers. Returns true if the kernel must
     /// run at `t`, because a handler that was idle has been invoked.
     pub fn update_triggers(&mut self, t: f64, values: &[f64]) -> bool {
-        self.time = t;
+        self.time = self.local_time(t);
         let mut run_now = false;
         for i in 0..self.triggers.len() {
             let Some(h) = self.triggers[i].handler else {
@@ -2758,6 +2827,7 @@ impl Kernel {
                     self.invoke_task(h, &name);
                     if self.procs[h].nbr_invocations == 1 {
                         run_now = true;
+                        self.next_hit = t;
                     }
                     self.triggers[i].prev_hit = Some(self.time);
                 }

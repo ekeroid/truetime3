@@ -68,6 +68,11 @@ class Kernel(KernelCore):
         Number of external trigger inputs (connect them to ``k.trigger(i)``)
         and the edges that invoke their handlers: ``"rising"``, ``"falling"``
         or ``"either"``.
+    clock_offset, clock_drift:
+        The kernel's local clock reads ``t * (1 + clock_drift) + clock_offset``
+        at simulation time ``t``. Timers, periods, deadlines and
+        ``current_time()`` follow the local clock; execution times, logs and
+        schedule traces use simulation time.
     """
 
     def __new__(cls, inputs: int = 0, outputs: int = 0, policy: Any = "FP", cpus: int = 1,
@@ -76,7 +81,10 @@ class Kernel(KernelCore):
 
     def __init__(self, inputs: int = 0, outputs: int = 0, policy: Any = "FP", cpus: int = 1,
                  name: str = "kernel", context_switch: float = 0.0, compat_truetime2: bool = False,
-                 triggers: int = 0, trigger_type: str = "rising"):
+                 triggers: int = 0, trigger_type: str = "rising", clock_offset: float = 0.0,
+                 clock_drift: float = 0.0):
+        if clock_offset != 0.0 or clock_drift != 0.0:
+            self.set_clock(clock_offset, clock_drift)
         if triggers > 0:
             self.set_triggers(triggers, trigger_type)
         if context_switch > 0:

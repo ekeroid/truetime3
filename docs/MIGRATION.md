@@ -30,6 +30,9 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `ttSleepUntil` / `ttSleep` / `ttSetNextSegment` | `k.sleep_until` / `k.sleep` / `k.set_next_segment` |
 | `ttAnalogIn` / `ttAnalogOut` | `k.analog_in(ch)` / `k.analog_out(ch, v)` |
 | `ttCurrentTime` / `ttGetInvoker` | `k.current_time()` / `k.get_invoker()` |
+| `ttCurrentTime(newTime)` | `k.current_time(new_time)` (returns the previous time) |
+| Clock offset and drift of the kernel block | `Kernel(..., clock_offset=0.0, clock_drift=0.0)` |
+| `ttSetKernelParameter('cpuscaling', s)` | `k.set_cpu_scaling(s)` |
 | `ttAttachDLHandler` / `ttAttachWCETHandler` | `k.attach_dl_handler` / `k.attach_wcet_handler` |
 | `ttNonPreemptible` / `ttNoSchedule` / `ttSetCPUAffinity` | `k.non_preemptible` / `k.no_schedule` / `k.set_cpu_affinity` |
 | `ttCreateLog(task, type, var, size)` | `k.create_log(task, type, size)` |
@@ -47,6 +50,14 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `rtsys->default_start(task)` etc. in a hook | `k.default_hook(tt.START, task_name)` |
 | Trigger inputs and trigger type of the kernel block | `Kernel(..., triggers=n, trigger_type="rising" / "falling" / "either")`, then `sim.connect(source, k.trigger(i))` |
 | `ttAttachTriggerHandler(nbr, handler[, minint])` | `k.attach_trigger_handler(nbr, handler, min_interval=0.0)` |
+
+## Clocks
+
+A kernel with a clock offset or drift reads `t * (1 + clock_drift) + clock_offset` at
+simulation time `t`. Timers, periods, deadlines and `current_time()` use this local time;
+execution times, logs and schedule plots use simulation time. If you drive a kernel
+yourself instead of with `Simulation`, run it next at `k.next_hit` rather than at
+`t + k.run(t)` (they are the same without offset or drift).
 
 ## External triggers
 
@@ -83,4 +94,4 @@ Blocking primitives can only be called from tasks. `notify`, `notify_all`, `give
 
 - Time-triggered dispatch and slot shifting
 - `ttCallBlockSystem` (call any Python function instead)
-- Network blocks, wireless, battery and clock drift
+- Network blocks, wireless and battery

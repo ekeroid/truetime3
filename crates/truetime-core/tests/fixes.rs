@@ -472,3 +472,80 @@ fn first_trigger_edge_is_accepted() {
         assert_eq!(got, want, "compat={compat}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Phase 2: clock offset and drift
+// ---------------------------------------------------------------------
+
+/// Run with the kernel's own next-hit times; returns the number of runs.
+fn run_clocked(k: &mut Kernel, stop: f64) -> usize {
+    let (mut t, mut n) = (0.0, 0);
+    while t <= stop {
+        k.run(t).expect("kernel error");
+        t = k.next_hit();
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn execution_time_is_not_scaled_by_clock_drift() {
+    for drift in [-0.01, 0.01] {
+        for compat in [false, true] {
+            let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+            k.set_compat_truetime2(compat);
+            k.set_clock(0.0, drift);
+            k.create_periodic_task("t", 0.0, 0.006, work(0.002));
+            k.create_log("t", LogType::ResponseTime, 10);
+            let runs = run_clocked(&mut k, 0.0115);
+            let resp = k.log_values("t", LogType::ResponseTime).unwrap()[0];
+            if !compat {
+                // two jobs: release and finish of each
+                assert_eq!(runs, 4, "drift={drift}");
+                assert!((resp - 0.002).abs() < 1e-15, "drift={drift}: {resp}");
+            } else if drift < 0.0 {
+                // Original: a slow clock makes segments end late (2 ms / 0.99).
+                assert!((resp - 0.002 / 0.99).abs() < 1e-15, "{resp}");
+            } else {
+                // Original: a fast clock wakes the kernel repeatedly before the
+                // segment ends.
+                assert!(runs > 8, "runs={runs}");
+            }
+        }
+    }
+}
+
+#[test]
+fn set_current_time_shifts_local_clock_only() {
+    let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+    let seen: Rc<RefCell<Vec<f64>>> = Rc::default();
+    let s2 = seen.clone();
+    k.create_periodic_task(
+        "t",
+        0.0,
+        0.01,
+        Box::new(move |k: &mut Kernel, seg| {
+            if seg == 1 {
+                let now = k.current_time();
+                s2.borrow_mut().push((now * 1e9).round() / 1e9);
+                if (now - 0.02).abs() < 1e-9 {
+                    let old = k.set_current_time(0.025); // the clock jumps 5 ms ahead
+                    assert_eq!(old, now);
+                }
+                0.001
+            } else {
+                FINISHED
+            }
+        }),
+    );
+    run_clocked(&mut k, 0.036);
+    // Jobs are released on the local clock: 0, 0.01, 0.02, then 0.03, 0.04
+    assert_eq!(*seen.borrow(), [0.0, 0.01, 0.02, 0.03, 0.04]);
+    // which after the jump is simulation time 0.025, 0.035 (the trace uses
+    // simulation time)
+    let starts: Vec<f64> = entered(&k, "t", TaskState::Running)
+        .iter()
+        .map(|t| (t * 1e9).round() / 1e9)
+        .collect();
+    assert_eq!(starts, [0.0, 0.01, 0.02, 0.025, 0.035]);
+}

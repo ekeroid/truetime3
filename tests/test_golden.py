@@ -478,8 +478,37 @@ def build_phase2(k, scenario, gen):
         k.create_handler("counter", 2, counter)
         k.attach_trigger_handler(2, "counter", min_interval=0.005)
         create_logs(k, "pid_task")
+    elif scenario.startswith("clock_"):
+        # servo1 on a kernel whose clock has an offset and drifts
+        k.create_periodic_task("pid_task", 0.0, 0.006, pid_job if gen else pid_code1, pid_data(0.006, 2, 1))
+        create_logs(k, "pid_task")
+        if scenario == "clock_sync":
+            def sync(k, seg, _):  # sets the local clock back by 1 ms every 50 ms
+                if seg > 1:
+                    return tt.FINISHED
+                k.current_time(k.current_time() - 0.001)
+                return 0.0001
+            k.create_handler("sync", 1, sync)
+            k.create_periodic_timer("sync_timer", 0.05, 0.05, "sync")
+    elif scenario == "dvs":
+        k.create_periodic_task("pid_task", 0.0, 0.006, pid_job if gen else pid_code1, pid_data(0.006, 2, 1))
+        create_logs(k, "pid_task")
+        state = {"n": 0}
+
+        def dvs(k, seg, _):  # toggles the CPU speed between half and full every 100 ms
+            if seg > 1:
+                return tt.FINISHED
+            state["n"] += 1
+            k.set_cpu_scaling(0.5 if state["n"] % 2 else 1.0)
+            return 0.0001
+
+        k.create_handler("dvs", 1, dvs)
+        k.create_periodic_timer("dvs_timer", 0.0507, 0.1, "dvs")
     else:
         raise ValueError(scenario)
+
+
+CLOCKS = {"clock_slow": (0.0013, -0.01), "clock_fast": (0.0, 0.01), "clock_sync": (0.0, 0.02)}
 
 
 def trigger_sources():
@@ -494,7 +523,8 @@ def trigger_sources():
 
 
 PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox", "cbs_soft", "cbs_hard",
-          "tbs", "hooks", "trigger"]
+          "tbs", "hooks", "trigger", "clock_slow", "clock_fast", "clock_sync",
+          "dvs"]
 
 
 def build(scenario, style="classic"):
@@ -504,7 +534,9 @@ def build(scenario, style="classic"):
                       cpus=2 if scenario == "mon_multicore" else 1,
                       context_switch=0.0001 if scenario == "mon_pi_cs" else 0.0,
                       compat_truetime2=True,
-                      triggers=2 if scenario == "trigger" else 0, trigger_type="either")
+                      triggers=2 if scenario == "trigger" else 0, trigger_type="either",
+                      clock_offset=CLOCKS.get(scenario, (0, 0))[0],
+                      clock_drift=CLOCKS.get(scenario, (0, 0))[1])
         build_phase2(k, scenario, style == "generator")
         sim = tt.Simulation()
         sim.connect(tt.square_wave(1.0), k.input(1), name="r")
