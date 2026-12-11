@@ -1,0 +1,274 @@
+// TrueTime 2.0 "oracle": runs the ORIGINAL TrueTime 2.0 C++ kernel
+// (runKernel + kernel primitives, unmodified) without MATLAB/Simulink,
+// driven by an idealised event-exact co-simulation loop. Produces golden
+// traces that the new implementation must reproduce.
+//
+// Build:  TRUETIME2_DIR=... tools/oracle/build.sh   (also regenerates golden/)
+// Usage:  ./oracle <scenario> <stoptime>  > trace.csv
+
+#define S_FUNCTION_NAME oracle
+#include "ttkernel_core.cpp"
+
+#include <cmath>
+#include <string>
+
+// ------------------------------------------------------------------
+// Scenario code (ported from examples/servo and examples/threeservos)
+// ------------------------------------------------------------------
+
+struct TaskData {
+  double u, Iold, Dold, yold, t;
+  double K, Ti, Td, beta, N, h;
+  int rChan, yChan, uChan;
+  bool late;
+};
+
+static void pidcalc(TaskData *d, double r, double y) {
+  double P = d->K * (d->beta * r - y);
+  double I = d->Iold;
+  double D = d->Td / (d->N * d->h + d->Td) * d->Dold +
+             d->N * d->K * d->Td / (d->N * d->h + d->Td) * (d->yold - y);
+  d->u = P + I + D;
+  d->Iold = d->Iold + d->K * d->h / d->Ti * (r - y);
+  d->Dold = D;
+  d->yold = y;
+}
+
+static TaskData *newData(double h, int y, int u) {
+  TaskData *d = new TaskData;
+  d->K = 0.96; d->Ti = 0.12; d->Td = 0.049; d->beta = 0.5; d->N = 10.0; d->h = h;
+  d->u = 0; d->t = 0; d->Iold = 0; d->Dold = 0; d->yold = 0;
+  d->rChan = 1; d->yChan = y; d->uChan = u; d->late = false;
+  return d;
+}
+
+double pid_code1(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1: pidcalc(d, ttAnalogIn(d->rChan), ttAnalogIn(d->yChan)); return 0.002;
+  default: ttAnalogOut(d->uChan, d->u); return FINISHED;
+  }
+}
+
+double pid_code3(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1: d->t = ttCurrentTime(); return 0.0;
+  case 2: pidcalc(d, ttAnalogIn(d->rChan), ttAnalogIn(d->yChan)); return 0.002;
+  case 3: ttAnalogOut(d->uChan, d->u); d->t += d->h; ttSleepUntil(d->t); return 0.0;
+  default: ttSetNextSegment(2); return 0.0;
+  }
+}
+
+double pid_code4(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1: {
+    double r = ttAnalogIn(d->rChan);
+    double *y = (double *)ttTryFetch("Samples");
+    pidcalc(d, r, *y);
+    delete y;
+    return 0.0018;
+  }
+  default: ttAnalogOut(d->uChan, d->u); return FINISHED;
+  }
+}
+
+double sampler_code(int seg, void *data) {
+  int *ch = (int *)data;
+  switch (seg) {
+  case 1:
+    ttTryPost("Samples", new double(ttAnalogIn(*ch)));
+    ttCreateJob("pid_task");
+    return 0.0002;
+  default: return FINISHED;
+  }
+}
+
+double pid_code_skips(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1:
+    if (d->late) { d->late = false; return FINISHED; }
+    pidcalc(d, ttAnalogIn(d->rChan), ttAnalogIn(d->yChan));
+    return 0.002;
+  default:
+    ttAnalogOut(d->uChan, d->u);
+    if (ttCurrentTime() > ttGetAbsDeadline()) d->late = true;
+    return FINISHED;
+  }
+}
+
+double dl_miss_code(int seg, void *data) {
+  char task[MAXCHARS];
+  if (sscanf(ttGetInvoker(), "DLtimer:%s", task)) ttKillJob(task);
+  return FINISHED;
+}
+
+double pid_code(int seg, void *data);
+static std::string scenario;
+double wcet_code(int seg, void *data) {
+  char task[MAXCHARS];
+  if (sscanf(ttGetInvoker(), "WCETtimer:%s", task)) ttKillJob(task);
+  return FINISHED;
+}
+static int nplants = 1;
+
+void init() {
+  static int chan2 = 2;
+  if (scenario == "servo1" || scenario == "servo1cs") {
+    if (scenario == "servo1cs") ttInitKernel(prioFP, 0.0002); else ttInitKernel(prioFP);
+    ttCreatePeriodicTask("pid_task", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));
+  } else if (scenario == "servo3") {
+    ttInitKernel(prioFP);
+    ttCreateTask("pid_task", 0.006, pid_code3, newData(0.006, 2, 1));
+    ttCreateJob("pid_task");
+  } else if (scenario == "servo4") {
+    ttInitKernel(prioFP);
+    ttCreateHandler("timer_handler", 1, sampler_code, &chan2);
+    ttCreatePeriodicTimer("timer", 0.0, 0.006, "timer_handler");
+    ttCreateMailbox("Samples", 10);
+    ttCreateTask("pid_task", 0.006, pid_code4, newData(0.006, 2, 1));
+  } else if (scenario.rfind("three_", 0) == 0) {
+    nplants = 3;
+    double (*code)(int, void *) = pid_code;
+    if (scenario == "three_multicore") ttSetNumberOfCPUs(2);
+    if (scenario == "three_dm" || scenario == "three_nonpreempt" || scenario == "three_multicore") ttInitKernel(prioDM);
+    else ttInitKernel(prioEDF);
+    if (scenario == "three_edf_skip") code = pid_code_skips;
+    const double periods[] = {0.006, 0.005, 0.004};
+    const char *names[] = {"pid_task1", "pid_task2", "pid_task3"};
+    for (int i = 0; i < 3; i++) {
+      ttCreatePeriodicTask(names[i], 0.0, periods[i], code, newData(periods[i], i + 2, i + 1));
+      ttCreateLog(names[i], 1, "resp", 2000);   // response time
+      ttCreateLog(names[i], 2, "rel", 2000);    // release latency
+      ttCreateLog(names[i], 3, "start", 2000);  // start latency
+    }
+    if (scenario == "three_nonpreempt") ttNonPreemptible("pid_task1");
+    if (scenario == "three_multicore") ttSetCPUAffinity("pid_task3", 2);
+    if (scenario == "three_wcet") {
+      ttCreateHandler("wcet_handler", 1, wcet_code);
+      ttSetWCET(0.0015, "pid_task2");
+      ttAttachWCETHandler("pid_task2", "wcet_handler");
+    }
+    if (scenario == "three_edf_kill") {
+      ttCreateHandler("dl_miss_handler", 1, dl_miss_code);
+      for (int i = 0; i < 3; i++) ttAttachDLHandler(names[i], "dl_miss_handler");
+    }
+  } else {
+    fprintf(stderr, "unknown scenario %s\n", scenario.c_str());
+    exit(1);
+  }
+}
+void cleanup() {}
+
+// pid_code is pid_code1 under its threeservos name
+double pid_code(int seg, void *data) { return pid_code1(seg, data); }
+
+// ------------------------------------------------------------------
+// Plant: DC servo G(s) = 1000/(s(s+1)), exact ZOH integration
+// ------------------------------------------------------------------
+struct Servo { double y = 0, v = 0; };
+static void servoStep(Servo &s, double u, double dt) {
+  double e = std::exp(-dt), a = 1.0 - e;
+  s.y += s.v * a + 1000.0 * u * (dt - a);
+  s.v = s.v * e + 1000.0 * u * a;
+}
+static double reference(double t) { return std::fmod(t, 1.0) < 0.5 ? 1.0 : -1.0; }
+
+// Schedule value per task, as computed in mdlOutputs (single CPU)
+static void scheduleValues(std::vector<double> &s) {
+  s.clear();
+  int i = 0;
+  for (DataNode *dn = (DataNode *)rtsys->taskList->getFirst(); dn; dn = (DataNode *)dn->getNext()) {
+    UserTask *t = (UserTask *)dn->data;
+    double v = i + 1;
+    if (t->state == RUNNING) v += 0.5; else if (t->state == READY) v += 0.25; else if (t->state == WAITING) v += 0.125;
+    s.push_back(v); i++;
+  }
+  for (DataNode *dn = (DataNode *)rtsys->handlerList->getFirst(); dn; dn = (DataNode *)dn->getNext()) {
+    InterruptHandler *h = (InterruptHandler *)dn->data;
+    double v = i + 1;
+    if (h->state == RUNNING) v += 0.5; else if (h->state == READY) v += 0.25;
+    s.push_back(v); i++;
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) { fprintf(stderr, "usage: oracle <scenario> <stoptime>\n"); return 1; }
+  scenario = argv[1];
+  double stop = atof(argv[2]);
+
+  // --- emulate mdlInitializeSizes (C++ kernel path) ---
+  rtsys = new RTsys;
+  rtsys->contextSwitchCode = contextSwitchCode;
+  rtsys->timeCmp = timeCmp; rtsys->prioCmp = prioCmp;
+  rtsys->default_arrival = default_arrival; rtsys->default_release = default_release;
+  rtsys->default_start = default_start; rtsys->default_suspend = default_suspend;
+  rtsys->default_resume = default_resume; rtsys->default_finish = default_finish;
+  rtsys->default_runkernel = default_runkernel;
+  rtsys->prioFP = prioFP; rtsys->prioEDF = prioEDF; rtsys->prioDM = prioDM;
+  rtsys->taskList = new List("TaskList", NULL);
+  rtsys->handlerList = new List("HandlerList", NULL);
+  rtsys->timerList = new List("TimerList", NULL);
+  rtsys->monitorList = new List("MonitorList", NULL);
+  rtsys->eventList = new List("EventList", NULL);
+  rtsys->mailboxList = new List("MailboxList", NULL);
+  rtsys->semaphoreList = new List("SemaphoreList", NULL);
+  rtsys->logList = new List("LogList", NULL);
+  rtsys->cbsList = new List("CBSList", NULL);
+  rtsys->tbsList = new List("TBSList", NULL);
+  rtsys->ttdispList = new List("TimeTriggeredDispatcherList", NULL);
+  rtsys->slotShiftList = new List("SlotShiftList", NULL);
+
+  // Plants are decided by the scenario; allocate generously
+  rtsys->nbrOfInputs = 4; rtsys->inputs = new double[4]();
+  rtsys->nbrOfOutputs = 3; rtsys->outputs = new double[3]();
+  rtsys->triggers = new Trigger[0];
+
+  init();
+  if (rtsys->error) { fprintf(stderr, "init error: %s\n", errbuf); return 1; }
+  rtsys->init_phase = false;
+
+  std::vector<Servo> plants(nplants);
+  std::vector<double> sched;
+
+  // --- idealised event-exact co-simulation loop ---
+  double t = 0.0;
+  rtsys->nextHit = 0.0;
+  printf("t");
+  for (int i = 0; i < nplants; i++) printf(",u%d", i + 1);
+  printf(",sched\n");
+  while (t <= stop) {
+    rtsys->inputs[0] = reference(t);
+    for (int i = 0; i < nplants; i++) rtsys->inputs[i + 1] = plants[i].y;
+    rtsys->time = t;
+    double timestep = runKernel(t);
+    if (rtsys->error) { fprintf(stderr, "kernel error at %g: %s\n", t, errbuf); return 1; }
+    rtsys->nextHit = t + timestep;
+
+    printf("%.17g", t);
+    for (int i = 0; i < nplants; i++) printf(",%.17g", rtsys->outputs[i]);
+    scheduleValues(sched);
+    printf(",");
+    for (size_t k = 0; k < sched.size(); k++) printf("%s%g", k ? " " : "", sched[k]);
+    printf("\n");
+
+    double tn = rtsys->nextHit;
+    if (tn > stop + 1e-9) break;
+    for (int i = 0; i < nplants; i++) servoStep(plants[i], rtsys->outputs[i], tn - t);
+    t = tn;
+  }
+  // Dump task logs (response time, release latency, start latency)
+  for (DataNode *dn = (DataNode *)rtsys->taskList->getFirst(); dn; dn = (DataNode *)dn->getNext()) {
+    UserTask *task = (UserTask *)dn->data;
+    for (int j = 0; j < 3; j++) {
+      Log *log = task->logs[j];
+      if (!log) continue;
+      printf("#log,%s,%d", task->name, j + 1);
+      for (int n = 0; n < log->entries; n++) printf(",%.17g", log->vals[n]);
+      printf("\n");
+    }
+  }
+  return 0;
+}

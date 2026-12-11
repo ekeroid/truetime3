@@ -1,0 +1,10 @@
+target/
+dist/
+build/
+tools/oracle/build/
+__pycache__/
+*.so
+*.pyd
+*.png
+*.trace.json
+.venv/

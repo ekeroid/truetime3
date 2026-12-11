@@ -1,0 +1,15 @@
+[package]
+name = "truetime-py"
+description = "Python bindings for TrueTime 3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+truetime-core = { path = "../truetime-core" }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }

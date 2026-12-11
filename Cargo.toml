@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/truetime-core", "crates/truetime-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Anton Cervin", "Dan Henriksson", "Martin Ohlin"]
+
+[profile.release]
+opt-level = 3

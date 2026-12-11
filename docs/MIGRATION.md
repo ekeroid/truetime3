@@ -1,0 +1,45 @@
+# From TrueTime 2.0 to TrueTime 3
+
+## Concepts
+
+| TrueTime 2.0 | TrueTime 3 (Python) |
+|---|---|
+| Kernel block + init function | `k = tt.Kernel(inputs, outputs, policy, cpus=..., context_switch=...)`, then create tasks |
+| `ttInitKernel('prioFP' / 'prioDM' / 'prioEDF')` | `policy="FP"` / `"DM"` / `"EDF"`, or a callable `f(task) -> float` |
+| `ttSetNumberOfCPUs(n)` | `Kernel(..., cpus=n)` |
+| Code function `[exectime, data] = f(seg, data)` | `def f(k, seg, data): ... return exectime`. `data` is mutable, so nothing has to be returned |
+| `exectime = -1` | `return tt.FINISHED`, or let a generator end |
+| Simulink wiring | `sim.connect(source, k.input(ch))`, `sim.connect(k.output(ch), plant.input(1))` |
+| Transfer Fcn block | `tt.LTIPlant.from_tf(num, den)` or `tt.LTIPlant(A, B, C)` |
+| Nonlinear Simulink subsystem | `tt.ODEPlant(f, g, x0)` |
+| Schedule scope | `tt.plot.plot_schedule(k)` and `tt.to_perfetto(k, "x.json")` |
+| Logs written to the workspace | `k.log_values(task, tt.RESPONSE_TIME)` |
+
+Channels and CPU numbers are 1-based, as in TrueTime.
+
+## Primitives
+
+| TrueTime 2.0 | TrueTime 3 |
+|---|---|
+| `ttCreateTask(name, deadline, code, data)` | `k.create_task(name, deadline, code, data)` |
+| `ttCreatePeriodicTask(name, start, period, code, data)` | `k.create_periodic_task(name, start, period, code, data)` |
+| `ttCreateHandler(name, prio, code, data)` | `k.create_handler(name, prio, code, data)` |
+| `ttCreateTimer` / `ttCreatePeriodicTimer` / `ttRemoveTimer` | `k.create_timer` / `k.create_periodic_timer(name, start, period, handler)` / `k.remove_timer` |
+| `ttCreateMailbox` / `ttTryPost` / `ttTryFetch` | `k.create_mailbox` / `k.try_post` / `k.try_fetch` (any Python object) |
+| `ttCreateJob(task[, time])` / `ttKillJob` | `k.create_job(task, time=None)` / `k.kill_job` |
+| `ttSleepUntil` / `ttSleep` / `ttSetNextSegment` | `k.sleep_until` / `k.sleep` / `k.set_next_segment` |
+| `ttAnalogIn` / `ttAnalogOut` | `k.analog_in(ch)` / `k.analog_out(ch, v)` |
+| `ttCurrentTime` / `ttGetInvoker` | `k.current_time()` / `k.get_invoker()` |
+| `ttAttachDLHandler` / `ttAttachWCETHandler` | `k.attach_dl_handler` / `k.attach_wcet_handler` |
+| `ttNonPreemptible` / `ttNoSchedule` / `ttSetCPUAffinity` | `k.non_preemptible` / `k.no_schedule` / `k.set_cpu_affinity` |
+| `ttCreateLog(task, type, var, size)` | `k.create_log(task, type, size)` |
+| `ttGet/SetPriority, Deadline, AbsDeadline, Period, WCET, Budget`, `ttGetRelease/Arrival/CPUTime` | `k.get_*` / `k.set_*(value, task=None)`. Without `task`, they act on the running task |
+
+## Not yet available (see ROADMAP)
+
+- Monitors, events and semaphores, and blocking `ttFetch`/`ttPost`/`ttRetrieve`
+- CBS and TBS servers, time-triggered dispatch and slot shifting
+- Custom hooks
+- `ttCallBlockSystem` (call any Python function instead)
+- Network blocks, wireless, battery and clock drift
+- External triggers
