@@ -291,9 +291,11 @@ fn run_and_compare(scenario: &str) {
         );
         for j in 0..n {
             let u: f64 = cols[1 + j].parse().unwrap();
-            assert_eq!(
-                u.to_bits(),
-                rec.outputs[j].to_bits(),
+            // The plant uses libm exp(), whose last bit differs between platforms
+            // (bit-exact on Linux/glibc, where the golden traces were made).
+            let tol = 1e-10 * u.abs().max(1.0);
+            assert!(
+                (u - rec.outputs[j]).abs() <= tol,
                 "{scenario} event {i} t={t}: u{} {u} vs {}",
                 j + 1,
                 rec.outputs[j]

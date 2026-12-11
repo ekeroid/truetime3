@@ -77,7 +77,7 @@ shim, so no MATLAB is needed. It runs the servo and threeservos examples in 11 s
 - two cores
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
-event times, control signals, schedules and task logs, down to the last bit. The
+event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
 Python tests (`pytest`) check the same traces through the Python API in both code styles.
 
 ```bash
