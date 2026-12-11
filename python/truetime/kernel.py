@@ -20,6 +20,10 @@ consumes CPU time, and returning ends the job::
         yield 0.002
         k.analog_out(1, d.u)
 
+Blocking primitives (``enter_monitor``, ``wait``, ``take``, ``fetch``, ``post``)
+take effect at the end of the segment: call them last in a segment, or right
+before a ``yield``. The task continues with the next segment once it is woken.
+
 Channel numbers and CPU numbers are 1-based, as in TrueTime.
 """
 

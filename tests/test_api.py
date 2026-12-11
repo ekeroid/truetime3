@@ -125,3 +125,105 @@ def test_multiple_kernels_in_one_simulation():
     sim.connect(ctrl.output(1), plant.input(1))
     res = sim.run(3.0)
     assert abs(res["unstable.y"][-1]) < 0.05
+
+
+def run_until(k, stop):
+    t = 0.0
+    while t <= stop:
+        t += k.run(t)
+
+
+def test_blocking_mailbox_passes_python_objects():
+    got = []
+    k = tt.Kernel(0, 0)
+    k.create_mailbox("mb", 1)
+
+    def producer(k, d):
+        for i in range(3):
+            k.post("mb", {"seq": i})  # blocks while the mailbox is full
+            yield 0.001
+
+    def consumer(k, d):
+        while True:
+            k.fetch("mb")  # blocks while the mailbox is empty
+            yield 0.0
+            got.append((k.current_time(), k.retrieve("mb")))
+            yield 0.002
+
+    k.create_task("producer", 1.0, producer)
+    k.set_priority(1, "producer")
+    k.create_task("consumer", 1.0, consumer)
+    k.set_priority(2, "consumer")
+    k.create_job("producer")
+    k.create_job("consumer")
+    run_until(k, 0.02)
+    assert [m["seq"] for _, m in got] == [0, 1, 2]
+
+
+def test_semaphore_and_event_from_handler():
+    log = []
+    k = tt.Kernel(0, 0)
+    k.create_semaphore("s", 0)
+    k.create_event("e")
+
+    def waiter(k, d):
+        while True:
+            k.take("s")
+            yield 0.0
+            k.wait("e")
+            yield 0.0
+            log.append(round(k.current_time(), 6))
+            yield 0.0005
+
+    def handler(k, seg, d):
+        if seg == 1:
+            k.give("s")
+            k.notify_all("e")  # nobody waits on e yet: no effect
+            return 0.0001
+        return tt.FINISHED
+
+    def notifier(k, seg, d):
+        if seg == 1:
+            k.notify("e")
+            return 0.0001
+        return tt.FINISHED
+
+    k.create_task("waiter", 1.0, waiter)
+    k.create_job("waiter")
+    k.create_handler("h", 1, handler)
+    k.create_handler("n", 2, notifier)
+    k.create_timer("t1", 0.001, "h")
+    k.create_timer("t2", 0.003, "n")
+    run_until(k, 0.01)
+    assert log == [0.0031]
+
+
+def test_monitor_errors():
+    k = tt.Kernel(0, 0)
+    k.create_monitor("m")
+    with pytest.raises(RuntimeError, match="not unique"):
+        k.create_monitor("m")
+    with pytest.raises(RuntimeError, match="Non-existent monitor"):
+        k.create_event("e", "nope")
+
+    def bad(k, seg, d):
+        k.exit_monitor("m")  # not holding it
+        return tt.FINISHED
+
+    k.create_periodic_task("t", 0, 0.01, bad)
+    with pytest.raises(RuntimeError, match="not holding monitor 'm'"):
+        k.run(0.0)
+
+
+def test_blocking_call_from_handler_is_an_error():
+    k = tt.Kernel(0, 0)
+    k.create_semaphore("s", 0)
+
+    def h(k, seg, d):
+        k.take("s")
+        return tt.FINISHED
+
+    k.create_handler("h", 1, h)
+    k.create_timer("t", 0.0, "h")
+    with pytest.raises(RuntimeError, match="ttTake: No running user task"):
+        k.run(0.0)

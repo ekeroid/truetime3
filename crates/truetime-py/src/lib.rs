@@ -410,6 +410,74 @@ impl KernelCore {
             None => py.None(),
         })
     }
+    fn fetch(&self, mailbox: &str) -> PyResult<()> {
+        self.k().fetch(mailbox);
+        self.check()
+    }
+    fn post(&self, mailbox: &str, msg: Py<PyAny>) -> PyResult<()> {
+        self.k().post(mailbox, Box::new(msg));
+        self.check()
+    }
+    fn retrieve(&self, py: Python<'_>, mailbox: &str) -> PyResult<Py<PyAny>> {
+        let m = self.k().retrieve(mailbox);
+        self.check()?;
+        Ok(match m {
+            Some(b) => match b.downcast::<Py<PyAny>>() {
+                Ok(p) => *p,
+                Err(_) => py.None(),
+            },
+            None => py.None(),
+        })
+    }
+
+    // ---------------- monitors, events and semaphores ----------------
+
+    fn create_monitor(&self, name: &str) -> PyResult<()> {
+        self.k().create_monitor(name);
+        self.check()
+    }
+    fn enter_monitor(&self, name: &str) -> PyResult<()> {
+        self.k().enter_monitor(name);
+        self.check()
+    }
+    fn exit_monitor(&self, name: &str) -> PyResult<()> {
+        self.k().exit_monitor(name);
+        self.check()
+    }
+    /// A free event, or with `monitor` an event bound to that monitor.
+    #[pyo3(signature = (name, monitor=None))]
+    fn create_event(&self, name: &str, monitor: Option<&str>) -> PyResult<()> {
+        self.k().create_event(name, monitor);
+        self.check()
+    }
+    fn wait(&self, event: &str) -> PyResult<()> {
+        self.k().wait(event);
+        self.check()
+    }
+    fn notify(&self, event: &str) -> PyResult<()> {
+        self.k().notify(event);
+        self.check()
+    }
+    fn notify_all(&self, event: &str) -> PyResult<()> {
+        self.k().notify_all(event);
+        self.check()
+    }
+    /// A counting semaphore; `maxval=1` makes it binary.
+    #[pyo3(signature = (name, initval=0, maxval=None))]
+    fn create_semaphore(&self, name: &str, initval: i32, maxval: Option<i32>) -> PyResult<()> {
+        self.k()
+            .create_semaphore(name, initval, maxval.unwrap_or(i32::MAX));
+        self.check()
+    }
+    fn take(&self, semaphore: &str) -> PyResult<()> {
+        self.k().take(semaphore);
+        self.check()
+    }
+    fn give(&self, semaphore: &str) -> PyResult<()> {
+        self.k().give(semaphore);
+        self.check()
+    }
+
     fn get_invoker(&self) -> Option<String> {
         self.k().get_invoker().map(|s| s.to_string())
     }

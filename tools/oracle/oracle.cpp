@@ -114,8 +114,244 @@ double wcet_code(int seg, void *data) {
 }
 static int nplants = 1;
 
+// ------------------------------------------------------------------
+// Phase 2 scenarios: monitors, events, semaphores, blocking mailboxes
+// ------------------------------------------------------------------
+
+// Enter monitor, work `crit` inside it (optionally a PID step), exit,
+// then work `tail` outside it.
+struct CritData { const char *mon; double crit, tail; TaskData *pid; };
+
+double crit_code(int seg, void *data) {
+  CritData *d = (CritData *)data;
+  switch (seg) {
+  case 1: ttEnterMonitor(d->mon); return 0.0;
+  case 2:
+    if (d->pid) pidcalc(d->pid, ttAnalogIn(d->pid->rChan), ttAnalogIn(d->pid->yChan));
+    return d->crit;
+  case 3:
+    ttExitMonitor(d->mon);
+    if (d->pid) ttAnalogOut(d->pid->uChan, d->pid->u);
+    return d->tail > 0.0 ? d->tail : FINISHED;
+  default: return FINISHED;
+  }
+}
+
+double busy_code(int seg, void *data) { return seg == 1 ? *(double *)data : FINISHED; }
+
+// Shared state of mon_event, protected by monitor "buf"
+struct BufData { int count, logged; double sample, y; TaskData *pid; };
+static BufData buf = {0, 0, 0.0, 0.0, NULL};
+
+double ev_sampler_code(int seg, void *) {
+  switch (seg) {
+  case 1: ttEnterMonitor("buf"); return 0.0;
+  case 2: buf.sample = ttAnalogIn(2); buf.count++; ttNotifyAll("nonempty"); return 0.0005;
+  default: ttExitMonitor("buf"); return FINISHED;
+  }
+}
+
+double ev_ctrl_code(int seg, void *) {
+  switch (seg) {
+  case 1: ttEnterMonitor("buf"); return 0.0;
+  case 2:
+    if (buf.count == 0) { ttWait((char *)"nonempty"); ttSetNextSegment(2); return 0.0; }
+    buf.y = buf.sample; buf.count = 0;
+    return 0.0002;
+  case 3: ttExitMonitor("buf"); pidcalc(buf.pid, ttAnalogIn(1), buf.y); return 0.0015;
+  default: ttAnalogOut(1, buf.pid->u); ttSetNextSegment(1); return 0.0;
+  }
+}
+
+double ev_logger_code(int seg, void *) {
+  switch (seg) {
+  case 1: ttEnterMonitor("buf"); return 0.0;
+  case 2: ttWait((char *)"nonempty"); return 0.0;  // always waits for the next sample
+  case 3: buf.logged++; ttExitMonitor("buf"); return 0.0003;
+  default: ttSetNextSegment(1); return 0.0;
+  }
+}
+
+double ev_watcher_code(int seg, void *) {
+  switch (seg) {
+  case 1: ttWait((char *)"tick"); return 0.0;  // free event
+  case 2: return 0.001;
+  default: ttSetNextSegment(1); return 0.0;
+  }
+}
+
+double tick_notify_code(int seg, void *) { return seg == 1 ? (ttNotify("tick"), 0.0001) : FINISHED; }
+
+// Semaphores
+double tick_give_code(int seg, void *) { return seg == 1 ? (ttGive("samples"), 0.0001) : FINISHED; }
+
+double sem_ctrl_code(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1: ttTake("samples"); return 0.0;
+  case 2: pidcalc(d, ttAnalogIn(d->rChan), ttAnalogIn(d->yChan)); return 0.002;
+  default: ttAnalogOut(d->uChan, d->u); ttSetNextSegment(1); return 0.0;
+  }
+}
+
+// Take "mutex", work, give it back `gives` times (beyond maxval is a no-op)
+struct MutexData { double crit; int gives; };
+double sem_mutex_code(int seg, void *data) {
+  MutexData *d = (MutexData *)data;
+  switch (seg) {
+  case 1: ttTake("mutex"); return 0.0;
+  case 2: return d->crit;
+  default: for (int i = 0; i < d->gives; i++) ttGive("mutex"); return FINISHED;
+  }
+}
+
+// Blocking mailboxes
+double mb_sampler_code(int seg, void *) {
+  if (seg > 1) return FINISHED;
+  double *y = new double(ttAnalogIn(2));
+  if (!ttTryPost("samples", y)) delete y;  // wakes a blocked reader
+  return 0.0002;
+}
+
+double mb_drain_code(int seg, void *) {
+  if (seg > 1) return FINISHED;
+  delete (double *)ttTryFetch("cmds");  // wakes a blocked writer
+  return 0.0001;
+}
+
+double mb_ctrl_code(int seg, void *data) {
+  TaskData *d = (TaskData *)data;
+  switch (seg) {
+  case 1: ttFetch("samples"); return 0.0;
+  case 2: {
+    double *y = (double *)ttRetrieve("samples");
+    pidcalc(d, ttAnalogIn(d->rChan), *y);
+    delete y;
+    return 0.0018;
+  }
+  default: ttAnalogOut(d->uChan, d->u); ttSetNextSegment(1); return 0.0;
+  }
+}
+
+// Sleeps 4 ms, then posts a counter, blocking while "cmds" is full
+double mb_reporter_code(int seg, void *data) {
+  int *n = (int *)data;
+  switch (seg) {
+  case 1: ttSleep(0.004); return 0.0;
+  case 2: ttPost("cmds", new double(++*n)); return 0.0001;
+  default: ttSetNextSegment(1); return 0.0;
+  }
+}
+
+double mb_logger_code(int seg, void *) {
+  switch (seg) {
+  case 1: ttFetch("cmds"); return 0.0;
+  case 2: delete (double *)ttRetrieve("cmds"); return 0.007;
+  default: ttSetNextSegment(1); return 0.0;
+  }
+}
+
+static void createLogs(const char *task) {
+  ttCreateLog(task, 1, "resp", 2000);
+  ttCreateLog(task, 2, "rel", 2000);
+  ttCreateLog(task, 3, "start", 2000);
+}
+
+static bool initPhase2() {
+  if (scenario == "mon_pi" || scenario == "mon_pi_cs") {
+    // Priority inversion: "low" holds the monitor that "ctrl" needs while
+    // "medium" would preempt it; priority inheritance lets "low" finish first.
+    if (scenario == "mon_pi_cs") ttInitKernel(prioFP, 0.0001); else ttInitKernel(prioFP);
+    ttCreateMonitor("mutex");
+    ttCreatePeriodicTask("ctrl", 0.001, 0.010, crit_code, new CritData{"mutex", 0.001, 0.0, newData(0.010, 2, 1)});
+    ttSetPriority(1, "ctrl");
+    ttCreatePeriodicTask("medium", 0.0015, 0.010, busy_code, new double(0.004));
+    ttSetPriority(2, "medium");
+    ttCreatePeriodicTask("low", 0.0, 0.025, crit_code, new CritData{"mutex", 0.003, 0.0005, NULL});
+    ttSetPriority(3, "low");
+    createLogs("ctrl");
+    createLogs("low");
+  } else if (scenario == "mon_multicore") {
+    // The monitor holder runs on the other core, behind a medium-priority task
+    ttSetNumberOfCPUs(2);
+    ttInitKernel(prioFP);
+    ttCreateMonitor("mutex");
+    ttCreatePeriodicTask("high", 0.001, 0.010, crit_code, new CritData{"mutex", 0.001, 0.0, newData(0.010, 2, 1)});
+    ttSetPriority(1, "high");
+    ttCreatePeriodicTask("low", 0.0, 0.020, crit_code, new CritData{"mutex", 0.004, 0.0005, NULL});
+    ttSetPriority(3, "low");
+    ttSetCPUAffinity("low", 2);
+    ttCreatePeriodicTask("mid", 0.0005, 0.010, busy_code, new double(0.003));
+    ttSetPriority(2, "mid");
+    ttSetCPUAffinity("mid", 2);
+    createLogs("high");
+  } else if (scenario == "mon_event") {
+    // Producer/consumer through a monitor with a condition variable, plus a free event
+    ttInitKernel(prioFP);
+    ttCreateMonitor("buf");
+    ttCreateEvent("nonempty", "buf");
+    ttCreateEvent("tick");
+    buf.pid = newData(0.006, 2, 1);
+    ttCreatePeriodicTask("sampler", 0.0, 0.006, ev_sampler_code, NULL);
+    ttSetPriority(2, "sampler");
+    ttCreateTask("ctrl", 0.006, ev_ctrl_code, NULL);
+    ttSetPriority(1, "ctrl");
+    ttCreateJob("ctrl");
+    ttCreateTask("logger", 0.006, ev_logger_code, NULL);
+    ttSetPriority(3, "logger");
+    ttCreateJob("logger");
+    ttCreateTask("watcher", 0.01, ev_watcher_code, NULL);
+    ttSetPriority(4, "watcher");
+    ttCreateJob("watcher");
+    ttCreateHandler("tick_handler", 1, tick_notify_code);
+    ttCreatePeriodicTimer("tick_timer", 0.0025, 0.01, "tick_handler");
+    createLogs("sampler");
+  } else if (scenario == "sem") {
+    // A counting semaphore given by a timer handler, and a binary semaphore as a mutex
+    ttInitKernel(prioFP);
+    ttCreateSemaphore("samples", 0);
+    ttCreateSemaphore("mutex", 1, 1);
+    ttCreateHandler("tick_handler", 1, tick_give_code);
+    ttCreatePeriodicTimer("tick_timer", 0.0, 0.006, "tick_handler");
+    ttCreateTask("ctrl", 0.006, sem_ctrl_code, newData(0.006, 2, 1));
+    ttSetPriority(1, "ctrl");
+    ttCreateJob("ctrl");
+    ttCreatePeriodicTask("a", 0.0005, 0.007, sem_mutex_code, new MutexData{0.002, 1});
+    ttSetPriority(2, "a");
+    ttCreatePeriodicTask("b", 0.0, 0.011, sem_mutex_code, new MutexData{0.003, 2});
+    ttSetPriority(3, "b");
+    ttCreatePeriodicTask("c", 0.0002, 0.013, sem_mutex_code, new MutexData{0.001, 1});
+    ttSetPriority(4, "c");
+    createLogs("a");
+    createLogs("b");
+    createLogs("c");
+  } else if (scenario == "mbox") {
+    // Blocking ttFetch/ttPost/ttRetrieve; ttTryPost and ttTryFetch from handlers wake them
+    ttInitKernel(prioFP);
+    ttCreateMailbox("samples", 2);
+    ttCreateMailbox("cmds", 1);
+    ttCreateHandler("sampler", 1, mb_sampler_code);
+    ttCreatePeriodicTimer("sample_timer", 0.0, 0.006, "sampler");
+    ttCreateHandler("drain", 2, mb_drain_code);
+    ttCreatePeriodicTimer("drain_timer", 0.003, 0.030, "drain");
+    ttCreateTask("ctrl", 0.006, mb_ctrl_code, newData(0.006, 2, 1));
+    ttSetPriority(1, "ctrl");
+    ttCreateJob("ctrl");
+    ttCreateTask("logger", 0.006, mb_logger_code, NULL);
+    ttSetPriority(3, "logger");
+    ttCreateJob("logger");
+    ttCreateTask("reporter", 0.004, mb_reporter_code, new int(0));
+    ttSetPriority(2, "reporter");
+    ttCreateJob("reporter");
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void init() {
   static int chan2 = 2;
+  if (initPhase2()) return;
   if (scenario == "servo1" || scenario == "servo1cs") {
     if (scenario == "servo1cs") ttInitKernel(prioFP, 0.0002); else ttInitKernel(prioFP);
     ttCreatePeriodicTask("pid_task", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));

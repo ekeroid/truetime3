@@ -12,9 +12,10 @@ holds the new code to the golden traces before any new features are added.
 - An oracle built from the original sources, with 11 golden scenarios checked bit for bit
 - Fixes, with a compatibility mode, for three TrueTime 2.0 defects
 
-## Phase 2: complete the kernel
+## Phase 2: complete the kernel (in progress)
 
 - Monitors (with priority inheritance), events, semaphores, and blocking mailbox operations
+  (done: oracle scenarios `mon_pi`, `mon_pi_cs`, `mon_multicore`, `mon_event`, `sem`, `mbox`)
 - CBS and TBS servers, time-triggered dispatcher and slot shifting (`cbs.h`, `slotshifting.cpp`)
 - User hooks (`ttAttachHook`) and external triggers (rising and falling edges into handlers)
 - Clock offset and drift, `ttCurrentTime(new)`, and CPU scaling and DVS from tasks

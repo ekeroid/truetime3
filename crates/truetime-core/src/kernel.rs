@@ -62,6 +62,16 @@ enum Node {
 enum ListId {
     TimeQ,
     ReadyQ(usize),
+    /// Waiting queue of a monitor (sorted by priority).
+    MonitorQ(usize),
+    /// Waiting queue of an event (sorted by priority).
+    EventQ(usize),
+    /// Waiting queue of a semaphore (FIFO).
+    SemaphoreQ(usize),
+    /// Tasks blocked in `fetch` on a mailbox (FIFO).
+    ReaderQ(usize),
+    /// Tasks blocked in `post` on a mailbox (FIFO).
+    WriterQ(usize),
 }
 
 struct Invocation {
@@ -116,6 +126,8 @@ pub struct Proc {
     code: Option<CodeFn>,
     nbr_invocations: i32,
     pending: VecDeque<Invocation>,
+    /// Message being handed over by a blocking `fetch` or `post`.
+    mb_data: Option<Message>,
     pub state: TaskState,
     list: Option<ListId>,
     kind: ProcKind,
@@ -134,6 +146,7 @@ impl Proc {
             code,
             nbr_invocations: 0,
             pending: VecDeque::new(),
+            mb_data: None,
             state: TaskState::Sleeping,
             list: None,
             kind,
@@ -186,6 +199,28 @@ struct Mailbox {
     name: String,
     max_size: usize,
     buffer: VecDeque<Message>,
+    reader_q: Vec<Node>,
+    writer_q: Vec<Node>,
+}
+
+struct Monitor {
+    name: String,
+    held_by: Option<usize>,
+    waiting_q: Vec<Node>,
+}
+
+struct Event {
+    name: String,
+    /// The monitor of a monitor event; `None` for a free event.
+    monitor: Option<usize>,
+    waiting_q: Vec<Node>,
+}
+
+struct Semaphore {
+    name: String,
+    value: i32,
+    max_value: i32,
+    waiting_q: Vec<Node>,
 }
 
 /// One schedule-trace entry: at `time`, process `proc` entered `state`.
@@ -222,6 +257,9 @@ pub struct Kernel {
     handlers: Vec<usize>,
     timers: Vec<Timer>,
     mailboxes: Vec<Mailbox>,
+    monitors: Vec<Monitor>,
+    events: Vec<Event>,
+    semaphores: Vec<Semaphore>,
 
     context_switch_time: f64,
     context_sim_time: f64,
@@ -275,6 +313,9 @@ impl Kernel {
             handlers: Vec::new(),
             timers: Vec::new(),
             mailboxes: Vec::new(),
+            monitors: Vec::new(),
+            events: Vec::new(),
+            semaphores: Vec::new(),
             context_switch_time: 0.0,
             context_sim_time: 0.0,
             kernel_handler: None,
@@ -583,7 +624,17 @@ impl Kernel {
                 let newrunning = self.ready_qs[i].first().map(|n| self.proc_of(*n));
                 if let Some(old) = self.runnings[i] {
                     if Some(old) != newrunning && self.procs[old].is_user_task() {
-                        self.hook_suspend(old);
+                        // FIX: a task that suspended itself (sleep_until or a
+                        // blocking primitive) has already run its suspend hook.
+                        // TrueTime 2.0 runs it a second time here, which
+                        // charges the context-switch overhead twice.
+                        let suspended_itself = matches!(
+                            self.procs[old].state,
+                            TaskState::Waiting | TaskState::Sleeping
+                        );
+                        if self.compat_tt2 || !suspended_itself {
+                            self.hook_suspend(old);
+                        }
                     }
                 }
                 if let Some(nr) = newrunning {
@@ -649,6 +700,11 @@ impl Kernel {
         match l {
             ListId::TimeQ => &mut self.time_q,
             ListId::ReadyQ(c) => &mut self.ready_qs[c],
+            ListId::MonitorQ(i) => &mut self.monitors[i].waiting_q,
+            ListId::EventQ(i) => &mut self.events[i].waiting_q,
+            ListId::SemaphoreQ(i) => &mut self.semaphores[i].waiting_q,
+            ListId::ReaderQ(i) => &mut self.mailboxes[i].reader_q,
+            ListId::WriterQ(i) => &mut self.mailboxes[i].writer_q,
         }
     }
 
@@ -656,6 +712,11 @@ impl Kernel {
         match l {
             ListId::TimeQ => &self.time_q,
             ListId::ReadyQ(c) => &self.ready_qs[c],
+            ListId::MonitorQ(i) => &self.monitors[i].waiting_q,
+            ListId::EventQ(i) => &self.events[i].waiting_q,
+            ListId::SemaphoreQ(i) => &self.semaphores[i].waiting_q,
+            ListId::ReaderQ(i) => &self.mailboxes[i].reader_q,
+            ListId::WriterQ(i) => &self.mailboxes[i].writer_q,
         }
     }
 
@@ -676,14 +737,23 @@ impl Kernel {
 
     /// Insertion sort from the tail, exactly like List::insertSorted:
     /// the new node is placed after the last node it does not beat.
+    /// Lists without a compare function are FIFO.
     fn insert_sorted(&mut self, l: ListId, n: Node) {
+        if matches!(
+            l,
+            ListId::SemaphoreQ(_) | ListId::ReaderQ(_) | ListId::WriterQ(_)
+        ) {
+            self.list_mut(l).push(n);
+            self.set_list(n, Some(l));
+            return;
+        }
         let len = self.list_ref(l).len();
         let mut pos = 0;
         for p in (0..len).rev() {
             let other = self.list_ref(l)[p];
             let beats = match l {
                 ListId::TimeQ => self.wakeup_time(n) < self.wakeup_time(other),
-                ListId::ReadyQ(_) => self.prio_cmp(n, other),
+                _ => self.prio_cmp(n, other),
             };
             if !beats {
                 pos = p + 1;
@@ -708,6 +778,12 @@ impl Kernel {
         if u.prio_raised {
             return u.temp_prio;
         }
+        self.prio_fcn(u)
+    }
+
+    /// The priority function of the policy (`rtsys->prioFcn`), ignoring
+    /// any priority raised by inheritance.
+    fn prio_fcn(&self, u: &UserTask) -> f64 {
         match &self.policy {
             Policy::FixedPriority => u.priority,
             Policy::DeadlineMonotonic => u.deadline,
@@ -907,6 +983,15 @@ impl Kernel {
     }
     fn find_mailbox(&self, name: &str) -> Option<usize> {
         self.mailboxes.iter().position(|m| m.name == name)
+    }
+    fn find_monitor(&self, name: &str) -> Option<usize> {
+        self.monitors.iter().position(|m| m.name == name)
+    }
+    fn find_event(&self, name: &str) -> Option<usize> {
+        self.events.iter().position(|e| e.name == name)
+    }
+    fn find_semaphore(&self, name: &str) -> Option<usize> {
+        self.semaphores.iter().position(|s| s.name == name)
     }
     fn running_user_task(&mut self, what: &str) -> Option<usize> {
         match self.running {
@@ -1112,6 +1197,8 @@ impl Kernel {
             name: name.to_string(),
             max_size,
             buffer: VecDeque::new(),
+            reader_q: Vec::new(),
+            writer_q: Vec::new(),
         });
     }
 
@@ -1371,7 +1458,18 @@ impl Kernel {
             return false;
         }
         mb.buffer.push_back(msg);
-        // TODO(phase 2): wake blocked readers (ttFetch/ttRetrieve).
+        // release first waiting reader, if any
+        if let Some(&first) = self.mailboxes[m].reader_q.first() {
+            let t = self.proc_of(first);
+            self.procs[t].mb_data = self.mailboxes[m].buffer.pop_front();
+            let aff = self.procs[t].affinity;
+            self.move_to_list(first, ListId::ReadyQ(aff));
+            if !self.compat_tt2 {
+                // FIX: TrueTime 2.0 leaves the woken reader in state WAITING
+                // while it sits in the ready queue (ttPost sets READY).
+                self.procs[t].state = TaskState::Ready;
+            }
+        }
         true
     }
 
@@ -1381,8 +1479,340 @@ impl Kernel {
             fail!(self, "ttTryFetch: Non-existent mailbox '{mailbox}'");
             return None;
         };
-        // TODO(phase 2): wake blocked writers (ttPost).
-        self.mailboxes[m].buffer.pop_front()
+        let msg = self.mailboxes[m].buffer.pop_front()?;
+        // release first waiting writer, if any
+        self.release_writer(m, false);
+        Some(msg)
+    }
+
+    /// Move the message of the first blocked writer into the buffer and
+    /// make the writer ready (the tail of ttFetch and ttTryFetch).
+    fn release_writer(&mut self, m: usize, set_ready: bool) {
+        if let Some(&first) = self.mailboxes[m].writer_q.first() {
+            let w = self.proc_of(first);
+            if let Some(msg) = self.procs[w].mb_data.take() {
+                self.mailboxes[m].buffer.push_back(msg);
+            }
+            let aff = self.procs[w].affinity;
+            self.move_to_list(first, ListId::ReadyQ(aff));
+            // FIX: ttTryFetch in TrueTime 2.0 leaves the woken writer in
+            // state WAITING while it sits in the ready queue (ttFetch sets READY).
+            if set_ready || !self.compat_tt2 {
+                self.procs[w].state = TaskState::Ready;
+            }
+        }
+    }
+
+    /// `ttFetch`: fetch a message, blocking while the mailbox is empty.
+    /// Get the message with [`Kernel::retrieve`] in a later segment.
+    pub fn fetch(&mut self, mailbox: &str) {
+        let Some(m) = self.find_mailbox(mailbox) else {
+            fail!(self, "ttFetch: Non-existent mailbox '{mailbox}'");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttFetch") else {
+            return;
+        };
+        if self.procs[t].mb_data.is_some() {
+            fail!(
+                self,
+                "ttFetch: Previously fetched message was not retrieved!"
+            );
+            return;
+        }
+        if self.mailboxes[m].buffer.is_empty() {
+            // block the fetching task
+            self.move_to_list(Node::Proc(t), ListId::ReaderQ(m));
+            self.procs[t].state = TaskState::Waiting;
+            self.hook_suspend(t);
+        } else {
+            self.procs[t].mb_data = self.mailboxes[m].buffer.pop_front();
+        }
+        // release first waiting writer, if any
+        self.release_writer(m, true);
+    }
+
+    /// `ttPost`: post a message, blocking while the mailbox is full.
+    pub fn post(&mut self, mailbox: &str, msg: Message) {
+        let Some(m) = self.find_mailbox(mailbox) else {
+            fail!(self, "ttPost: Non-existent mailbox '{mailbox}'!");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttPost") else {
+            return;
+        };
+        if self.mailboxes[m].buffer.len() == self.mailboxes[m].max_size {
+            // block the posting task, keeping the message in the task
+            self.move_to_list(Node::Proc(t), ListId::WriterQ(m));
+            self.procs[t].state = TaskState::Waiting;
+            self.hook_suspend(t);
+            self.procs[t].mb_data = Some(msg);
+        } else {
+            self.mailboxes[m].buffer.push_back(msg);
+            // release first waiting reader, if any
+            if let Some(&first) = self.mailboxes[m].reader_q.first() {
+                let r = self.proc_of(first);
+                self.procs[r].mb_data = self.mailboxes[m].buffer.pop_front();
+                let aff = self.procs[r].affinity;
+                self.move_to_list(first, ListId::ReadyQ(aff));
+                self.procs[r].state = TaskState::Ready;
+            }
+        }
+    }
+
+    /// `ttRetrieve`: the message obtained by the last [`Kernel::fetch`].
+    pub fn retrieve(&mut self, mailbox: &str) -> Option<Message> {
+        if self.find_mailbox(mailbox).is_none() {
+            fail!(self, "ttRetrieve: Non-existent mailbox '{mailbox}'");
+            return None;
+        }
+        let t = self.running_user_task("ttRetrieve")?;
+        self.procs[t].mb_data.take()
+    }
+
+    // ------------------------------------------------------------------
+    // Monitors, events and semaphores
+    // ------------------------------------------------------------------
+
+    /// `ttCreateMonitor`.
+    pub fn create_monitor(&mut self, name: &str) {
+        if name.is_empty() {
+            fail!(self, "ttCreateMonitor: Name should be a non-empty string!");
+            return;
+        }
+        if self.find_monitor(name).is_some() {
+            fail!(self, "ttCreateMonitor: Name of monitor not unique!");
+            return;
+        }
+        self.monitors.push(Monitor {
+            name: name.to_string(),
+            held_by: None,
+            waiting_q: Vec::new(),
+        });
+    }
+
+    /// `ttEnterMonitor`: blocks while another task holds the monitor. The
+    /// holder inherits the priority of the blocked task if it is higher.
+    pub fn enter_monitor(&mut self, name: &str) {
+        let Some(m) = self.find_monitor(name) else {
+            fail!(self, "ttEnterMonitor: Non-existent monitor '{name}'!");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttEnterMonitor") else {
+            return;
+        };
+        let Some(h) = self.monitors[m].held_by else {
+            self.monitors[m].held_by = Some(t);
+            return;
+        };
+        self.move_to_list(Node::Proc(t), ListId::MonitorQ(m));
+        self.procs[t].state = TaskState::Waiting;
+        self.hook_suspend(t);
+        // Priority inheritance
+        let holder = self.procs[h].user().unwrap();
+        let blocker_prio = if holder.prio_raised {
+            holder.temp_prio
+        } else {
+            self.prio_fcn(holder)
+        };
+        let blocked_prio = self.prio_fcn(self.procs[t].user().unwrap());
+        if blocker_prio > blocked_prio {
+            // blocked by a lower-priority task
+            let holder = self.procs[h].user_mut().unwrap();
+            holder.temp_prio = blocked_prio;
+            holder.prio_raised = true;
+            // FIX: TrueTime 2.0 only reshuffles the ready queue of the current
+            // CPU, so a holder bound to another core keeps its old place in
+            // its own ready queue.
+            let q = if self.compat_tt2 {
+                ListId::ReadyQ(self.current_cpu)
+            } else {
+                ListId::ReadyQ(self.procs[h].affinity)
+            };
+            if self.procs[h].list == Some(q) {
+                self.move_to_list(Node::Proc(h), q);
+                self.procs[h].state = TaskState::Ready;
+            }
+        }
+    }
+
+    /// `ttExitMonitor`: the first waiting task (if any) gets the monitor.
+    pub fn exit_monitor(&mut self, name: &str) {
+        let Some(m) = self.find_monitor(name) else {
+            fail!(self, "ttExitMonitor: Non-existent monitor '{name}'!");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttExitMonitor") else {
+            return;
+        };
+        if self.monitors[m].held_by != Some(t) {
+            fail!(
+                self,
+                "ttExitMonitor: Task '{}' not holding monitor '{name}'!",
+                self.procs[t].name
+            );
+            return;
+        }
+        // Priority inheritance, reset
+        let u = self.procs[t].user_mut().unwrap();
+        u.temp_prio = 0.0;
+        u.prio_raised = false;
+        let q = ListId::ReadyQ(self.current_cpu);
+        if self.procs[t].list == Some(q) {
+            self.move_to_list(Node::Proc(t), q);
+            self.procs[t].state = TaskState::Ready;
+        }
+        self.monitors[m].held_by = None;
+        // Move first waiting task to readyQ
+        if let Some(&first) = self.monitors[m].waiting_q.first() {
+            let w = self.proc_of(first);
+            let aff = self.procs[w].affinity;
+            self.move_to_list(first, ListId::ReadyQ(aff));
+            self.procs[w].state = TaskState::Ready;
+            self.monitors[m].held_by = Some(w);
+        }
+    }
+
+    /// `ttCreateEvent(name)` (a free event, `monitor = None`) or
+    /// `ttCreateEvent(name, monitor)` (an event bound to a monitor).
+    pub fn create_event(&mut self, name: &str, monitor: Option<&str>) {
+        let mon = match monitor {
+            Some(mname) => match self.find_monitor(mname) {
+                Some(m) => Some(m),
+                None => {
+                    fail!(self, "ttCreateEvent: Non-existent monitor '{mname}'!");
+                    return;
+                }
+            },
+            None => None,
+        };
+        if name.is_empty() {
+            fail!(self, "ttCreateEvent: Name should be a non-empty string!");
+            return;
+        }
+        if self.find_event(name).is_some() {
+            fail!(self, "ttCreateEvent: Name of event not unique!");
+            return;
+        }
+        self.events.push(Event {
+            name: name.to_string(),
+            monitor: mon,
+            waiting_q: Vec::new(),
+        });
+    }
+
+    /// `ttWait`: wait for an event. Waiting on a monitor event releases the
+    /// monitor; the task holds it again when it is notified and resumes.
+    pub fn wait(&mut self, event: &str) {
+        let Some(e) = self.find_event(event) else {
+            fail!(self, "ttWait: Non-existent event '{event}'!");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttWait") else {
+            return;
+        };
+        self.move_to_list(Node::Proc(t), ListId::EventQ(e));
+        self.procs[t].state = TaskState::Waiting;
+        self.hook_suspend(t);
+        if let Some(m) = self.events[e].monitor {
+            let mname = self.monitors[m].name.clone();
+            self.exit_monitor(&mname);
+        }
+    }
+
+    /// Where a notified task goes: the ready queue (free event) or the
+    /// waiting queue of the event's monitor.
+    fn notify_task(&mut self, e: usize, n: Node) {
+        let t = self.proc_of(n);
+        let (q, state) = match self.events[e].monitor {
+            None => (ListId::ReadyQ(self.procs[t].affinity), TaskState::Ready),
+            Some(m) => (ListId::MonitorQ(m), TaskState::Waiting),
+        };
+        self.procs[t].state = state;
+        self.move_to_list(n, q);
+    }
+
+    /// `ttNotify`: wake the highest-priority task waiting for the event.
+    pub fn notify(&mut self, event: &str) {
+        let Some(e) = self.find_event(event) else {
+            fail!(self, "ttNotify: Non-existent event '{event}'!");
+            return;
+        };
+        if let Some(&first) = self.events[e].waiting_q.first() {
+            self.notify_task(e, first);
+        }
+    }
+
+    /// `ttNotifyAll`: wake all tasks waiting for the event.
+    pub fn notify_all(&mut self, event: &str) {
+        let Some(e) = self.find_event(event) else {
+            fail!(self, "ttNotifyAll: Non-existent event '{event}'!");
+            return;
+        };
+        for n in self.events[e].waiting_q.clone() {
+            self.notify_task(e, n);
+        }
+    }
+
+    /// `ttCreateSemaphore(name, initval[, maxval])`. Use `i32::MAX` for no
+    /// upper bound; `max_value = 1` makes a binary semaphore.
+    pub fn create_semaphore(&mut self, name: &str, init_value: i32, max_value: i32) {
+        if name.is_empty() {
+            fail!(
+                self,
+                "ttCreateSemaphore: Name should be a non-empty string!"
+            );
+            return;
+        }
+        if self.find_semaphore(name).is_some() {
+            fail!(self, "ttCreateSemaphore: Name of semaphore not unique!");
+            return;
+        }
+        self.semaphores.push(Semaphore {
+            name: name.to_string(),
+            value: init_value,
+            max_value,
+            waiting_q: Vec::new(),
+        });
+    }
+
+    /// `ttTake`: blocks (FIFO) while the semaphore value is not positive.
+    pub fn take(&mut self, semaphore: &str) {
+        let Some(s) = self.find_semaphore(semaphore) else {
+            fail!(self, "ttTake: Non-existent semaphore '{semaphore}'!");
+            return;
+        };
+        let Some(t) = self.running_user_task("ttTake") else {
+            return;
+        };
+        self.semaphores[s].value -= 1;
+        if self.semaphores[s].value < 0 {
+            self.move_to_list(Node::Proc(t), ListId::SemaphoreQ(s));
+            self.procs[t].state = TaskState::Waiting;
+            self.hook_suspend(t);
+        }
+    }
+
+    /// `ttGive`: no effect if the semaphore is already at its maximum value.
+    pub fn give(&mut self, semaphore: &str) {
+        let Some(s) = self.find_semaphore(semaphore) else {
+            fail!(self, "ttGive: Non-existent semaphore '{semaphore}'!");
+            return;
+        };
+        let sem = &mut self.semaphores[s];
+        if sem.value >= sem.max_value {
+            return;
+        }
+        sem.value += 1;
+        if sem.value <= 0 {
+            // Move first waiting task to readyQ
+            if let Some(&first) = self.semaphores[s].waiting_q.first() {
+                let t = self.proc_of(first);
+                let aff = self.procs[t].affinity;
+                self.move_to_list(first, ListId::ReadyQ(aff));
+                self.procs[t].state = TaskState::Ready;
+            }
+        }
     }
 
     /// `ttGetInvoker`: what invoked the running handler (None for tasks).

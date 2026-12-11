@@ -100,7 +100,307 @@ def kill_from_invoker(prefix):
     return code
 
 
+# ---------------------------------------------------------------- Phase 2
+# Monitors, events, semaphores and blocking mailboxes (same as tools/oracle)
+
+def crit_code(mon, crit, tail=0.0, pid=None):
+    """Enter monitor, work `crit` inside it (optionally a PID step), exit, work `tail`."""
+    def code(k, seg, _):
+        if seg == 1:
+            k.enter_monitor(mon)
+            return 0.0
+        if seg == 2:
+            if pid:
+                pidcalc(pid, k.analog_in(pid.rChan), k.analog_in(pid.yChan))
+            return crit
+        if seg == 3:
+            k.exit_monitor(mon)
+            if pid:
+                k.analog_out(pid.uChan, pid.u)
+            return tail if tail > 0 else tt.FINISHED
+        return tt.FINISHED
+    return code
+
+
+def crit_job(mon, crit, tail=0.0, pid=None):
+    """crit_code as a generator."""
+    def job(k, _):
+        k.enter_monitor(mon)
+        yield 0.0
+        if pid:
+            pidcalc(pid, k.analog_in(pid.rChan), k.analog_in(pid.yChan))
+        yield crit
+        k.exit_monitor(mon)
+        if pid:
+            k.analog_out(pid.uChan, pid.u)
+        if tail > 0:
+            yield tail
+    return job
+
+
+def busy(c):
+    return lambda k, seg, _: c if seg == 1 else tt.FINISHED
+
+
+def create_logs(k, task):
+    for lt in (tt.RESPONSE_TIME, tt.RELEASE_LATENCY, tt.START_LATENCY):
+        k.create_log(task, lt, 2000)
+
+
+def build_phase2(k, scenario, gen):
+    crit = crit_job if gen else crit_code
+    if scenario in ("mon_pi", "mon_pi_cs"):
+        k.create_monitor("mutex")
+        k.create_periodic_task("ctrl", 0.001, 0.010, crit("mutex", 0.001, pid=pid_data(0.010, 2, 1)))
+        k.set_priority(1, "ctrl")
+        k.create_periodic_task("medium", 0.0015, 0.010, busy(0.004))
+        k.set_priority(2, "medium")
+        k.create_periodic_task("low", 0.0, 0.025, crit("mutex", 0.003, 0.0005))
+        k.set_priority(3, "low")
+        create_logs(k, "ctrl")
+        create_logs(k, "low")
+    elif scenario == "mon_multicore":
+        k.create_monitor("mutex")
+        k.create_periodic_task("high", 0.001, 0.010, crit("mutex", 0.001, pid=pid_data(0.010, 2, 1)))
+        k.set_priority(1, "high")
+        k.create_periodic_task("low", 0.0, 0.020, crit("mutex", 0.004, 0.0005))
+        k.set_priority(3, "low")
+        k.set_cpu_affinity("low", 2)
+        k.create_periodic_task("mid", 0.0005, 0.010, busy(0.003))
+        k.set_priority(2, "mid")
+        k.set_cpu_affinity("mid", 2)
+        create_logs(k, "high")
+    elif scenario == "mon_event":
+        b = SimpleNamespace(count=0, logged=0, sample=0.0, y=0.0, pid=pid_data(0.006, 2, 1))
+        k.create_monitor("buf")
+        k.create_event("nonempty", "buf")
+        k.create_event("tick")
+
+        def sampler(k, seg, _):
+            if seg == 1:
+                k.enter_monitor("buf")
+                return 0.0
+            if seg == 2:
+                b.sample = k.analog_in(2)
+                b.count += 1
+                k.notify_all("nonempty")
+                return 0.0005
+            k.exit_monitor("buf")
+            return tt.FINISHED
+
+        def ctrl(k, seg, _):
+            if seg == 1:
+                k.enter_monitor("buf")
+                return 0.0
+            if seg == 2:
+                if b.count == 0:
+                    k.wait("nonempty")
+                    k.set_next_segment(2)
+                    return 0.0
+                b.y, b.count = b.sample, 0
+                return 0.0002
+            if seg == 3:
+                k.exit_monitor("buf")
+                pidcalc(b.pid, k.analog_in(1), b.y)
+                return 0.0015
+            k.analog_out(1, b.pid.u)
+            k.set_next_segment(1)
+            return 0.0
+
+        def ctrl_loop(k, _):
+            while True:
+                k.enter_monitor("buf")
+                yield 0.0
+                while b.count == 0:
+                    k.wait("nonempty")  # releases the monitor until notified
+                    yield 0.0
+                b.y, b.count = b.sample, 0
+                yield 0.0002
+                k.exit_monitor("buf")
+                pidcalc(b.pid, k.analog_in(1), b.y)
+                yield 0.0015
+                k.analog_out(1, b.pid.u)
+                yield 0.0
+
+        def logger(k, seg, _):
+            if seg == 1:
+                k.enter_monitor("buf")
+                return 0.0
+            if seg == 2:
+                k.wait("nonempty")  # always waits for the next sample
+                return 0.0
+            if seg == 3:
+                b.logged += 1
+                k.exit_monitor("buf")
+                return 0.0003
+            k.set_next_segment(1)
+            return 0.0
+
+        def watcher(k, seg, _):
+            if seg == 1:
+                k.wait("tick")  # free event
+                return 0.0
+            if seg == 2:
+                return 0.001
+            k.set_next_segment(1)
+            return 0.0
+
+        def tick(k, seg, _):
+            if seg == 1:
+                k.notify("tick")
+                return 0.0001
+            return tt.FINISHED
+
+        k.create_periodic_task("sampler", 0.0, 0.006, sampler)
+        k.set_priority(2, "sampler")
+        k.create_task("ctrl", 0.006, ctrl_loop if gen else ctrl)
+        k.set_priority(1, "ctrl")
+        k.create_job("ctrl")
+        k.create_task("logger", 0.006, logger)
+        k.set_priority(3, "logger")
+        k.create_job("logger")
+        k.create_task("watcher", 0.01, watcher)
+        k.set_priority(4, "watcher")
+        k.create_job("watcher")
+        k.create_handler("tick_handler", 1, tick)
+        k.create_periodic_timer("tick_timer", 0.0025, 0.01, "tick_handler")
+        create_logs(k, "sampler")
+    elif scenario == "sem":
+        k.create_semaphore("samples", 0)
+        k.create_semaphore("mutex", 1, 1)
+
+        def tick(k, seg, _):
+            if seg == 1:
+                k.give("samples")
+                return 0.0001
+            return tt.FINISHED
+
+        def ctrl(k, seg, d):
+            if seg == 1:
+                k.take("samples")
+                return 0.0
+            if seg == 2:
+                pidcalc(d, k.analog_in(d.rChan), k.analog_in(d.yChan))
+                return 0.002
+            k.analog_out(d.uChan, d.u)
+            k.set_next_segment(1)
+            return 0.0
+
+        def ctrl_loop(k, d):
+            while True:
+                k.take("samples")
+                yield 0.0
+                pidcalc(d, k.analog_in(d.rChan), k.analog_in(d.yChan))
+                yield 0.002
+                k.analog_out(d.uChan, d.u)
+                yield 0.0
+
+        def mutex(crit, gives):
+            def job(k, _):
+                k.take("mutex")
+                yield 0.0
+                yield crit
+                for _ in range(gives):  # beyond maxval is a no-op
+                    k.give("mutex")
+            return job
+
+        k.create_handler("tick_handler", 1, tick)
+        k.create_periodic_timer("tick_timer", 0.0, 0.006, "tick_handler")
+        k.create_task("ctrl", 0.006, ctrl_loop if gen else ctrl, pid_data(0.006, 2, 1))
+        k.set_priority(1, "ctrl")
+        k.create_job("ctrl")
+        for name, start, period, c, gives, prio in [("a", 0.0005, 0.007, 0.002, 1, 2),
+                                                    ("b", 0.0, 0.011, 0.003, 2, 3),
+                                                    ("c", 0.0002, 0.013, 0.001, 1, 4)]:
+            k.create_periodic_task(name, start, period, mutex(c, gives))
+            k.set_priority(prio, name)
+        for name in "abc":
+            create_logs(k, name)
+    elif scenario == "mbox":
+        k.create_mailbox("samples", 2)
+        k.create_mailbox("cmds", 1)
+
+        def sampler(k, seg, _):
+            if seg > 1:
+                return tt.FINISHED
+            k.try_post("samples", k.analog_in(2))  # wakes a blocked reader
+            return 0.0002
+
+        def drain(k, seg, _):
+            if seg > 1:
+                return tt.FINISHED
+            k.try_fetch("cmds")  # wakes a blocked writer
+            return 0.0001
+
+        def ctrl(k, seg, d):
+            if seg == 1:
+                k.fetch("samples")
+                return 0.0
+            if seg == 2:
+                pidcalc(d, k.analog_in(d.rChan), k.retrieve("samples"))
+                return 0.0018
+            k.analog_out(d.uChan, d.u)
+            k.set_next_segment(1)
+            return 0.0
+
+        def ctrl_loop(k, d):
+            while True:
+                k.fetch("samples")
+                yield 0.0
+                pidcalc(d, k.analog_in(d.rChan), k.retrieve("samples"))
+                yield 0.0018
+                k.analog_out(d.uChan, d.u)
+                yield 0.0
+
+        def logger(k, _):
+            while True:
+                k.fetch("cmds")
+                yield 0.0
+                k.retrieve("cmds")
+                yield 0.007
+                yield 0.0
+
+        def reporter(k, d):  # sleeps 4 ms, then posts a counter, blocking while full
+            while True:
+                k.sleep(0.004)
+                yield 0.0
+                d.n += 1
+                k.post("cmds", d.n)
+                yield 0.0001
+                yield 0.0
+
+        k.create_handler("sampler", 1, sampler)
+        k.create_periodic_timer("sample_timer", 0.0, 0.006, "sampler")
+        k.create_handler("drain", 2, drain)
+        k.create_periodic_timer("drain_timer", 0.003, 0.030, "drain")
+        k.create_task("ctrl", 0.006, ctrl_loop if gen else ctrl, pid_data(0.006, 2, 1))
+        k.set_priority(1, "ctrl")
+        k.create_job("ctrl")
+        k.create_task("logger", 0.006, logger)
+        k.set_priority(3, "logger")
+        k.create_job("logger")
+        k.create_task("reporter", 0.004, reporter, SimpleNamespace(n=0))
+        k.set_priority(2, "reporter")
+        k.create_job("reporter")
+    else:
+        raise ValueError(scenario)
+
+
+PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox"]
+
+
 def build(scenario, style="classic"):
+    if scenario in PHASE2:
+        k = tt.Kernel(2, 1, "FP", cpus=2 if scenario == "mon_multicore" else 1,
+                      context_switch=0.0001 if scenario == "mon_pi_cs" else 0.0,
+                      compat_truetime2=True)
+        build_phase2(k, scenario, style == "generator")
+        plant = tt.LTIPlant.from_tf([1000], [1, 1, 0], name="servo1")
+        sim = tt.Simulation()
+        sim.connect(tt.square_wave(1.0), k.input(1), name="r")
+        sim.connect(plant.output(1), k.input(2))
+        sim.connect(k.output(1), plant.input(1))
+        return k, sim
     three = scenario.startswith("three_")
     policy = "DM" if scenario in ("three_dm", "three_nonpreempt", "three_multicore") else (
         "EDF" if three else "FP")
@@ -175,7 +475,7 @@ def load(scenario):
 
 
 SCENARIOS = ["servo1", "servo1cs", "servo3", "servo4", "three_dm", "three_edf", "three_edf_kill",
-             "three_edf_skip", "three_nonpreempt", "three_multicore", "three_wcet"]
+             "three_edf_skip", "three_nonpreempt", "three_multicore", "three_wcet"] + PHASE2
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -196,7 +496,7 @@ def test_golden(scenario):
         assert k.log_values(task, lt) == want, f"log {task} {lt}"
 
 
-@pytest.mark.parametrize("scenario", ["servo1", "servo1cs", "servo3", "three_dm", "three_edf"])
+@pytest.mark.parametrize("scenario", ["servo1", "servo1cs", "servo3", "three_dm", "three_edf"] + PHASE2)
 def test_golden_generator_style(scenario):
     """Generator-style code functions give the identical schedule."""
     rows, _ = load(scenario)

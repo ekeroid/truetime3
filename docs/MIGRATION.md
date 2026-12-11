@@ -34,10 +34,34 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `ttNonPreemptible` / `ttNoSchedule` / `ttSetCPUAffinity` | `k.non_preemptible` / `k.no_schedule` / `k.set_cpu_affinity` |
 | `ttCreateLog(task, type, var, size)` | `k.create_log(task, type, size)` |
 | `ttGet/SetPriority, Deadline, AbsDeadline, Period, WCET, Budget`, `ttGetRelease/Arrival/CPUTime` | `k.get_*` / `k.set_*(value, task=None)`. Without `task`, they act on the running task |
+| `ttCreateMonitor` / `ttEnterMonitor` / `ttExitMonitor` | `k.create_monitor(name)` / `k.enter_monitor(name)` / `k.exit_monitor(name)` |
+| `ttCreateEvent(name)` / `ttCreateEvent(name, monitor)` | `k.create_event(name)` / `k.create_event(name, monitor)` |
+| `ttWait` / `ttNotify` / `ttNotifyAll` | `k.wait(event)` / `k.notify(event)` / `k.notify_all(event)` |
+| `ttCreateSemaphore(name, init[, max])` / `ttTake` / `ttGive` | `k.create_semaphore(name, initval=0, maxval=None)` / `k.take(name)` / `k.give(name)` |
+| `ttFetch` / `ttPost` / `ttRetrieve` | `k.fetch(mailbox)` / `k.post(mailbox, msg)` / `k.retrieve(mailbox)` (any Python object) |
+
+## Blocking primitives
+
+`enter_monitor`, `wait`, `take`, `fetch` and `post` may block. As in TrueTime, the rest of
+the segment's code still runs at once; the segment's execution time is consumed after
+the task is woken, and then the next segment runs. Call a blocking primitive last in its
+segment. In generator style, that means right before a `yield`:
+
+```python
+def consumer(k, d):
+    while True:
+        k.fetch("samples")         # blocks while the mailbox is empty
+        yield 0.0
+        y = k.retrieve("samples")  # the fetched message
+        ...
+        yield 0.002
+```
+
+Blocking primitives can only be called from tasks. `notify`, `notify_all`, `give`,
+`try_post` and `try_fetch` also work from interrupt handlers.
 
 ## Not yet available (see ROADMAP)
 
-- Monitors, events and semaphores, and blocking `ttFetch`/`ttPost`/`ttRetrieve`
 - CBS and TBS servers, time-triggered dispatch and slot shifting
 - Custom hooks
 - `ttCallBlockSystem` (call any Python function instead)

@@ -2,6 +2,9 @@
 //! bit for bit, traces produced by the ORIGINAL TrueTime 2.0 C++ kernel
 //! (see tools/oracle). Scenarios are the servo and threeservos examples.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use truetime_core::{cosimulate, CodeFn, Kernel, LogType, Plant, Policy, FINISHED};
 
 /// DC servo 1000/(s(s+1)), exact ZOH, same arithmetic as the oracle.
@@ -136,7 +139,402 @@ fn pid_code_skips(mut d: Pid) -> CodeFn {
     })
 }
 
+/// Enter monitor, work `crit` inside it (optionally a PID step), exit,
+/// then work `tail` outside it.
+fn crit_code(mon: &'static str, crit: f64, tail: f64, mut pid: Option<Pid>) -> CodeFn {
+    Box::new(move |k: &mut Kernel, seg| match seg {
+        1 => {
+            k.enter_monitor(mon);
+            0.0
+        }
+        2 => {
+            if let Some(d) = &mut pid {
+                let (r, y) = (k.analog_in(d.r_chan), k.analog_in(d.y_chan));
+                d.calc(r, y);
+            }
+            crit
+        }
+        3 => {
+            k.exit_monitor(mon);
+            if let Some(d) = &pid {
+                k.analog_out(d.u_chan, d.u);
+            }
+            if tail > 0.0 {
+                tail
+            } else {
+                FINISHED
+            }
+        }
+        _ => FINISHED,
+    })
+}
+
+fn busy(c: f64) -> CodeFn {
+    Box::new(move |_k: &mut Kernel, seg| if seg == 1 { c } else { FINISHED })
+}
+
+fn create_logs(k: &mut Kernel, task: &str) {
+    k.create_log(task, LogType::ResponseTime, 2000);
+    k.create_log(task, LogType::ReleaseLatency, 2000);
+    k.create_log(task, LogType::StartLatency, 2000);
+}
+
+/// Shared state of mon_event, protected by monitor "buf".
+struct Buf {
+    count: i32,
+    logged: i32,
+    sample: f64,
+    y: f64,
+    pid: Pid,
+}
+
+/// Phase 2 scenarios: monitors, events, semaphores, blocking mailboxes.
+fn build_phase2(k: &mut Kernel, scenario: &str) {
+    match scenario {
+        "mon_pi" | "mon_pi_cs" => {
+            if scenario == "mon_pi_cs" {
+                k.set_context_switch_overhead(0.0001);
+            }
+            k.create_monitor("mutex");
+            let pid = Pid::new(0.010, 2, 1);
+            k.create_periodic_task(
+                "ctrl",
+                0.001,
+                0.010,
+                crit_code("mutex", 0.001, 0.0, Some(pid)),
+            );
+            k.set_priority(1.0, Some("ctrl"));
+            k.create_periodic_task("medium", 0.0015, 0.010, busy(0.004));
+            k.set_priority(2.0, Some("medium"));
+            k.create_periodic_task("low", 0.0, 0.025, crit_code("mutex", 0.003, 0.0005, None));
+            k.set_priority(3.0, Some("low"));
+            create_logs(k, "ctrl");
+            create_logs(k, "low");
+        }
+        "mon_multicore" => {
+            k.create_monitor("mutex");
+            let pid = Pid::new(0.010, 2, 1);
+            k.create_periodic_task(
+                "high",
+                0.001,
+                0.010,
+                crit_code("mutex", 0.001, 0.0, Some(pid)),
+            );
+            k.set_priority(1.0, Some("high"));
+            k.create_periodic_task("low", 0.0, 0.020, crit_code("mutex", 0.004, 0.0005, None));
+            k.set_priority(3.0, Some("low"));
+            k.set_cpu_affinity("low", 2);
+            k.create_periodic_task("mid", 0.0005, 0.010, busy(0.003));
+            k.set_priority(2.0, Some("mid"));
+            k.set_cpu_affinity("mid", 2);
+            create_logs(k, "high");
+        }
+        "mon_event" => {
+            k.create_monitor("buf");
+            k.create_event("nonempty", Some("buf"));
+            k.create_event("tick", None);
+            let buf = Rc::new(RefCell::new(Buf {
+                count: 0,
+                logged: 0,
+                sample: 0.0,
+                y: 0.0,
+                pid: Pid::new(0.006, 2, 1),
+            }));
+            let b = buf.clone();
+            k.create_periodic_task(
+                "sampler",
+                0.0,
+                0.006,
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.enter_monitor("buf");
+                        0.0
+                    }
+                    2 => {
+                        let mut b = b.borrow_mut();
+                        b.sample = k.analog_in(2);
+                        b.count += 1;
+                        k.notify_all("nonempty");
+                        0.0005
+                    }
+                    _ => {
+                        k.exit_monitor("buf");
+                        FINISHED
+                    }
+                }),
+            );
+            k.set_priority(2.0, Some("sampler"));
+            let b = buf.clone();
+            k.create_task(
+                "ctrl",
+                0.006,
+                Box::new(move |k: &mut Kernel, seg| {
+                    let mut b = b.borrow_mut();
+                    match seg {
+                        1 => {
+                            k.enter_monitor("buf");
+                            0.0
+                        }
+                        2 => {
+                            if b.count == 0 {
+                                k.wait("nonempty");
+                                k.set_next_segment(2);
+                                return 0.0;
+                            }
+                            b.y = b.sample;
+                            b.count = 0;
+                            0.0002
+                        }
+                        3 => {
+                            k.exit_monitor("buf");
+                            let (r, y) = (k.analog_in(1), b.y);
+                            b.pid.calc(r, y);
+                            0.0015
+                        }
+                        _ => {
+                            k.analog_out(1, b.pid.u);
+                            k.set_next_segment(1);
+                            0.0
+                        }
+                    }
+                }),
+            );
+            k.set_priority(1.0, Some("ctrl"));
+            k.create_job("ctrl");
+            let b = buf;
+            k.create_task(
+                "logger",
+                0.006,
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.enter_monitor("buf");
+                        0.0
+                    }
+                    2 => {
+                        k.wait("nonempty"); // always waits for the next sample
+                        0.0
+                    }
+                    3 => {
+                        b.borrow_mut().logged += 1;
+                        k.exit_monitor("buf");
+                        0.0003
+                    }
+                    _ => {
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(3.0, Some("logger"));
+            k.create_job("logger");
+            k.create_task(
+                "watcher",
+                0.01,
+                Box::new(|k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.wait("tick"); // free event
+                        0.0
+                    }
+                    2 => 0.001,
+                    _ => {
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(4.0, Some("watcher"));
+            k.create_job("watcher");
+            k.create_handler(
+                "tick_handler",
+                1.0,
+                Box::new(|k: &mut Kernel, seg| {
+                    if seg == 1 {
+                        k.notify("tick");
+                        0.0001
+                    } else {
+                        FINISHED
+                    }
+                }),
+            );
+            k.create_periodic_timer("tick_timer", 0.0025, 0.01, "tick_handler");
+            create_logs(k, "sampler");
+        }
+        "sem" => {
+            k.create_semaphore("samples", 0, i32::MAX);
+            k.create_semaphore("mutex", 1, 1);
+            k.create_handler(
+                "tick_handler",
+                1.0,
+                Box::new(|k: &mut Kernel, seg| {
+                    if seg == 1 {
+                        k.give("samples");
+                        0.0001
+                    } else {
+                        FINISHED
+                    }
+                }),
+            );
+            k.create_periodic_timer("tick_timer", 0.0, 0.006, "tick_handler");
+            let mut d = Pid::new(0.006, 2, 1);
+            k.create_task(
+                "ctrl",
+                0.006,
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.take("samples");
+                        0.0
+                    }
+                    2 => {
+                        let (r, y) = (k.analog_in(d.r_chan), k.analog_in(d.y_chan));
+                        d.calc(r, y);
+                        0.002
+                    }
+                    _ => {
+                        k.analog_out(d.u_chan, d.u);
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(1.0, Some("ctrl"));
+            k.create_job("ctrl");
+            // Take "mutex", work, give it back `gives` times (beyond maxval is a no-op)
+            let mutex = |crit: f64, gives: usize| -> CodeFn {
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.take("mutex");
+                        0.0
+                    }
+                    2 => crit,
+                    _ => {
+                        for _ in 0..gives {
+                            k.give("mutex");
+                        }
+                        FINISHED
+                    }
+                })
+            };
+            for (name, start, period, crit, gives, prio) in [
+                ("a", 0.0005, 0.007, 0.002, 1, 2.0),
+                ("b", 0.0, 0.011, 0.003, 2, 3.0),
+                ("c", 0.0002, 0.013, 0.001, 1, 4.0),
+            ] {
+                k.create_periodic_task(name, start, period, mutex(crit, gives));
+                k.set_priority(prio, Some(name));
+            }
+            for name in ["a", "b", "c"] {
+                create_logs(k, name);
+            }
+        }
+        "mbox" => {
+            k.create_mailbox("samples", 2);
+            k.create_mailbox("cmds", 1);
+            k.create_handler(
+                "sampler",
+                1.0,
+                Box::new(|k: &mut Kernel, seg| {
+                    if seg > 1 {
+                        return FINISHED;
+                    }
+                    let y = k.analog_in(2);
+                    k.try_post("samples", Box::new(y)); // wakes a blocked reader
+                    0.0002
+                }),
+            );
+            k.create_periodic_timer("sample_timer", 0.0, 0.006, "sampler");
+            k.create_handler(
+                "drain",
+                2.0,
+                Box::new(|k: &mut Kernel, seg| {
+                    if seg > 1 {
+                        return FINISHED;
+                    }
+                    k.try_fetch("cmds"); // wakes a blocked writer
+                    0.0001
+                }),
+            );
+            k.create_periodic_timer("drain_timer", 0.003, 0.030, "drain");
+            let mut d = Pid::new(0.006, 2, 1);
+            k.create_task(
+                "ctrl",
+                0.006,
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.fetch("samples");
+                        0.0
+                    }
+                    2 => {
+                        let y = *k.retrieve("samples").unwrap().downcast::<f64>().unwrap();
+                        let r = k.analog_in(d.r_chan);
+                        d.calc(r, y);
+                        0.0018
+                    }
+                    _ => {
+                        k.analog_out(d.u_chan, d.u);
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(1.0, Some("ctrl"));
+            k.create_job("ctrl");
+            k.create_task(
+                "logger",
+                0.006,
+                Box::new(|k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.fetch("cmds");
+                        0.0
+                    }
+                    2 => {
+                        k.retrieve("cmds");
+                        0.007
+                    }
+                    _ => {
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(3.0, Some("logger"));
+            k.create_job("logger");
+            // Sleeps 4 ms, then posts a counter, blocking while "cmds" is full
+            let mut n = 0;
+            k.create_task(
+                "reporter",
+                0.004,
+                Box::new(move |k: &mut Kernel, seg| match seg {
+                    1 => {
+                        k.sleep(0.004);
+                        0.0
+                    }
+                    2 => {
+                        n += 1;
+                        k.post("cmds", Box::new(n as f64));
+                        0.0001
+                    }
+                    _ => {
+                        k.set_next_segment(1);
+                        0.0
+                    }
+                }),
+            );
+            k.set_priority(2.0, Some("reporter"));
+            k.create_job("reporter");
+        }
+        _ => panic!("unknown scenario {scenario}"),
+    }
+}
+
 fn build(scenario: &str, compat: bool) -> (Kernel, usize) {
+    if !scenario.starts_with("three_") && !scenario.starts_with("servo") {
+        let cpus = if scenario == "mon_multicore" { 2 } else { 1 };
+        let mut k = Kernel::with_cpus(2, 1, Policy::FixedPriority, cpus);
+        k.set_compat_truetime2(compat);
+        build_phase2(&mut k, scenario);
+        assert!(!k.has_error(), "init error: {:?}", k.take_error());
+        return (k, 1);
+    }
     let three = scenario.starts_with("three_");
     let policy = match scenario {
         "three_dm" | "three_nonpreempt" | "three_multicore" => Policy::DeadlineMonotonic,
@@ -378,4 +776,30 @@ fn golden_three_multicore() {
 #[test]
 fn golden_three_wcet_overrun() {
     run_and_compare("three_wcet");
+}
+
+// Phase 2: monitors, events, semaphores and blocking mailboxes
+#[test]
+fn golden_monitor_priority_inheritance() {
+    run_and_compare("mon_pi");
+}
+#[test]
+fn golden_monitor_context_switch() {
+    run_and_compare("mon_pi_cs");
+}
+#[test]
+fn golden_monitor_multicore() {
+    run_and_compare("mon_multicore");
+}
+#[test]
+fn golden_monitor_events() {
+    run_and_compare("mon_event");
+}
+#[test]
+fn golden_semaphores() {
+    run_and_compare("sem");
+}
+#[test]
+fn golden_blocking_mailboxes() {
+    run_and_compare("mbox");
 }

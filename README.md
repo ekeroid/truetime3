@@ -13,8 +13,9 @@ scheduling, execution times and communication delays affect control performance.
 | Simulink diagram, ode45 + zero crossings | `truetime.Simulation`: event-exact loop, exact ZOH for LTI plants, SciPy for nonlinear plants |
 | Schedule scope | Matplotlib schedule plots and Perfetto traces |
 
-**Status: Phase 1 (kernel).** The kernel is a line-by-line port of TrueTime 2.0's
-`runKernel` and is verified to reproduce traces from the original C++ kernel *bit for bit*.
+**Status: Phase 2 (completing the kernel), in progress.** The kernel is a line-by-line port
+of TrueTime 2.0's `runKernel` and is verified to reproduce traces from the original C++ kernel
+*bit for bit*.
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Quick start
@@ -64,10 +65,22 @@ maps every `tt*` primitive to its new name.
 - Getters and setters for priority, deadline, period, WCET and budget
 - A co-simulation of any number of kernels, LTI plants and ODE plants
 
+## What's in Phase 2 so far
+
+- Monitors with priority inheritance (`enter_monitor`, `exit_monitor`)
+- Events, free or bound to a monitor (`wait`, `notify`, `notify_all`)
+- Counting and binary semaphores (`take`, `give`)
+- Blocking mailboxes (`fetch`, `post`, `retrieve`); `try_post` and `try_fetch` now wake
+  blocked readers and writers
+
+A blocking call ends the code segment, as in TrueTime: the task resumes with the next
+segment (or the next `yield`) once it is woken.
+
 ## Validation against the original
 
 `tools/oracle` compiles the **unmodified TrueTime 2.0 kernel sources** against a small MEX
-shim, so no MATLAB is needed. It runs the servo and threeservos examples in 11 scenarios:
+shim, so no MATLAB is needed. It runs the servo and threeservos examples, and servo
+loops built around the Phase 2 primitives, in 17 scenarios:
 
 - FP, DM and EDF scheduling
 - `sleep_until` loops
@@ -76,6 +89,12 @@ shim, so no MATLAB is needed. It runs the servo and threeservos examples in 11 s
 - deadline-miss kill, skip-next and WCET-overrun handling
 - non-preemptive tasks
 - two cores
+- priority inheritance in a monitor (with and without context-switch overhead, and with
+  the monitor holder on the other core): `mon_pi`, `mon_pi_cs`, `mon_multicore`
+- a producer/consumer with a monitor and condition variable, and a free event:
+  `mon_event`
+- a counting semaphore given by a timer handler, and a binary semaphore as a mutex: `sem`
+- blocking `fetch`/`post`/`retrieve`, woken by `try_post`/`try_fetch` from handlers: `mbox`
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
 event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
@@ -88,7 +107,7 @@ cargo test --release && pytest
 
 ### Behaviour that differs from TrueTime 2.0
 
-The port found three places where TrueTime 2.0 appears to be wrong. TrueTime 3 fixes them
+The port found these places where TrueTime 2.0 appears to be wrong. TrueTime 3 fixes them
 by default. `Kernel(..., compat_truetime2=True)` restores the original behaviour, and the
 golden tests use that mode.
 
@@ -106,6 +125,24 @@ golden tests use that mode.
    timer next to a periodic task's own timer, this drops the wrong list entry and leaves a
    dangling pointer. In Rust the expired timer is removed directly. This one cannot change
    simulation results, so it has no compatibility switch.
+4. **Suspend hook runs twice when a task suspends itself.** `ttSleepUntil`, `ttSleep` and
+   the blocking primitives (`ttEnterMonitor`, `ttWait`, `ttTake`, `ttFetch`, `ttPost`) call
+   the suspend hook, and `runKernel` calls it again when it switches to the next task. With
+   a context-switch overhead, every sleep or block therefore costs two context switches.
+   TrueTime 3 runs the hook once.
+5. **`ttTryPost` and `ttTryFetch` wake a blocked task without making it READY.** The
+   woken reader or writer is moved to the ready queue but stays in state WAITING until it
+   runs, so the schedule shows it as waiting. `ttPost` and `ttFetch` set READY correctly.
+6. **Priority inheritance across cores.** `ttEnterMonitor` raises the holder's priority
+   but only re-sorts the ready queue of the *calling* CPU. A holder bound to another core
+   keeps its old place in its own ready queue, so a medium-priority task there can still
+   delay it. TrueTime 3 re-sorts the holder's own ready queue.
+
+Some simplifications of TrueTime 2.0 are kept as they are, since they are design choices
+rather than defects: priority inheritance is not transitive; `exit_monitor` drops all
+inherited priority even when the task still holds another monitor; a task moved from an
+event to its monitor's queue by `notify` does not raise the holder's priority; and the
+monitor of a killed job stays held.
 
 ## Layout
 

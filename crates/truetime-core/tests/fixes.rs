@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use truetime_core::{CodeFn, Kernel, LogType, Policy, FINISHED};
+use truetime_core::{CodeFn, Kernel, LogType, Policy, TaskState, FINISHED};
 
 fn run(k: &mut Kernel, stop: f64) {
     let mut t = 0.0;
@@ -164,4 +164,182 @@ fn bench_pure_rust() {
         "pure Rust: 100 s simulated, {n} kernel events in {:?}",
         t0.elapsed()
     );
+}
+
+// ---------------------------------------------------------------------
+// Phase 2: monitors, events, semaphores and blocking mailboxes
+// ---------------------------------------------------------------------
+
+fn proc_index(k: &Kernel, name: &str) -> usize {
+    k.procs().iter().position(|p| p.name == name).unwrap()
+}
+
+/// Times at which `name` entered `state`, from the schedule trace.
+fn entered(k: &Kernel, name: &str, state: TaskState) -> Vec<f64> {
+    let i = proc_index(k, name);
+    k.trace()
+        .iter()
+        .filter(|e| e.proc == i && e.state == state)
+        .map(|e| e.time)
+        .collect()
+}
+
+/// Enter `mon`, work `crit` inside it, exit.
+fn critical(mon: &'static str, crit: f64) -> CodeFn {
+    Box::new(move |k: &mut Kernel, seg| match seg {
+        1 => {
+            k.enter_monitor(mon);
+            0.0
+        }
+        2 => crit,
+        3 => {
+            k.exit_monitor(mon);
+            FINISHED
+        }
+        _ => FINISHED,
+    })
+}
+
+#[test]
+fn blocking_charges_one_context_switch() {
+    for compat in [false, true] {
+        let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+        k.set_compat_truetime2(compat);
+        k.set_context_switch_overhead(0.0001);
+        k.create_monitor("m");
+        k.create_periodic_task("low", 0.0, 1.0, critical("m", 0.003));
+        k.set_priority(2.0, Some("low"));
+        k.create_periodic_task("high", 0.001, 1.0, critical("m", 0.001));
+        k.set_priority(1.0, Some("high"));
+        run(&mut k, 0.01);
+        // high is released at 0.001 (one switch for the release and one for
+        // preempting low), starts at 0.0012 and blocks at once.
+        let blocked = entered(&k, "high", TaskState::Waiting)[0];
+        assert!((blocked - 0.0012).abs() < 1e-9, "blocked at {blocked}");
+        let resumed = *entered(&k, "low", TaskState::Running)
+            .iter()
+            .find(|&&t| t > blocked)
+            .unwrap();
+        let switches = ((resumed - blocked) / 0.0001).round() as i32;
+        // Original: the suspend hook runs in ttEnterMonitor and again in
+        // runKernel, so two context switches are simulated.
+        assert_eq!(switches, if compat { 2 } else { 1 }, "compat={compat}");
+    }
+}
+
+#[test]
+fn sleeping_charges_one_context_switch() {
+    for compat in [false, true] {
+        let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+        k.set_compat_truetime2(compat);
+        k.set_context_switch_overhead(0.0001);
+        k.create_task(
+            "sleeper",
+            1.0,
+            Box::new(|k: &mut Kernel, seg| match seg {
+                1 => {
+                    k.sleep(0.005);
+                    0.0
+                }
+                2 => 0.001,
+                _ => FINISHED,
+            }),
+        );
+        k.set_priority(1.0, Some("sleeper"));
+        k.create_periodic_task("other", 0.0, 1.0, work(0.004));
+        k.set_priority(2.0, Some("other"));
+        k.create_job("sleeper");
+        run(&mut k, 0.01);
+        let slept = entered(&k, "sleeper", TaskState::Sleeping)[0];
+        let other = entered(&k, "other", TaskState::Running)[0];
+        let switches = ((other - slept) / 0.0001).round() as i32;
+        assert_eq!(switches, if compat { 2 } else { 1 }, "compat={compat}");
+    }
+}
+
+/// A reader blocked in `fetch`, woken by `try_post` from a handler that
+/// keeps running afterwards; and a writer blocked in `post`, woken by
+/// `try_fetch` from a handler.
+fn woken_by_try(compat: bool, writer: bool) -> (TaskState, TaskState) {
+    let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+    k.set_compat_truetime2(compat);
+    k.create_mailbox("mb", 1);
+    k.create_task(
+        "t",
+        1.0,
+        Box::new(move |k: &mut Kernel, seg| match seg {
+            1 => {
+                if writer {
+                    k.post("mb", Box::new(1.0));
+                    k.post("mb", Box::new(2.0)); // full: blocks
+                } else {
+                    k.fetch("mb"); // empty: blocks
+                }
+                0.0
+            }
+            _ => FINISHED,
+        }),
+    );
+    k.create_handler(
+        "h",
+        1.0,
+        Box::new(move |k: &mut Kernel, seg| {
+            if seg > 1 {
+                return FINISHED;
+            }
+            if writer {
+                k.try_fetch("mb");
+            } else {
+                k.try_post("mb", Box::new(1.0));
+            }
+            0.001
+        }),
+    );
+    k.create_job("t");
+    k.create_timer("wake", 0.002, "h");
+    let t = proc_index(&k, "t");
+    k.run(0.0).unwrap();
+    let before = k.procs()[t].state;
+    k.run(0.002).unwrap(); // h has woken t and runs for 1 ms more
+    (before, k.procs()[t].state)
+}
+
+#[test]
+fn try_post_and_try_fetch_make_woken_task_ready() {
+    for writer in [false, true] {
+        assert_eq!(
+            woken_by_try(false, writer),
+            (TaskState::Waiting, TaskState::Ready)
+        );
+        // Original: the woken task sits in the ready queue in state WAITING.
+        assert_eq!(
+            woken_by_try(true, writer),
+            (TaskState::Waiting, TaskState::Waiting)
+        );
+    }
+}
+
+#[test]
+fn priority_inheritance_across_cores() {
+    for compat in [false, true] {
+        let mut k = Kernel::with_cpus(0, 0, Policy::FixedPriority, 2);
+        k.set_compat_truetime2(compat);
+        k.create_monitor("m");
+        k.create_periodic_task("high", 0.001, 1.0, critical("m", 0.001));
+        k.set_priority(1.0, Some("high"));
+        // low holds the monitor on core 2, behind mid
+        k.create_periodic_task("low", 0.0, 1.0, critical("m", 0.004));
+        k.set_priority(3.0, Some("low"));
+        k.set_cpu_affinity("low", 2);
+        k.create_periodic_task("mid", 0.0005, 1.0, work(0.003));
+        k.set_priority(2.0, Some("mid"));
+        k.set_cpu_affinity("mid", 2);
+        run(&mut k, 0.01);
+        let resumed = entered(&k, "low", TaskState::Running)[1];
+        // With inheritance low preempts mid as soon as high blocks at 0.001.
+        // Original: low's place in core 2's ready queue is not updated, so it
+        // waits for mid to finish at 0.0035.
+        let want = if compat { 0.0035 } else { 0.001 };
+        assert!((resumed - want).abs() < 1e-9, "compat={compat}: {resumed}");
+    }
 }
