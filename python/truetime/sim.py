@@ -1,7 +1,8 @@
 """Event-exact co-simulation of kernels and continuous-time plants.
 
 Replaces the Simulink diagram. Time advances from kernel event to kernel
-event (plus optional logging instants). Kernel outputs are held constant
+event (plus optional logging instants, and the edges of trigger sources
+that announce them with ``next_change``). Kernel outputs are held constant
 between events, so linear plants are integrated exactly (zero-order hold)
 and nonlinear plants with an adaptive ODE solver over each interval.
 """
@@ -10,6 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
+
+import bisect
+import math
 
 import numpy as np
 from scipy.linalg import expm
@@ -123,11 +127,37 @@ class ODEPlant(Plant):
 
 # ---------------------------------------------------------------- signals
 
+# Sources may define ``next_change(t)``, the first time after ``t`` at which
+# their value jumps. The simulation then stops exactly there, which matters
+# for kernel trigger inputs: their edges invoke handlers at that instant.
+
 def square_wave(frequency: float = 1.0, amplitude: float = 1.0, offset: float = 0.0) -> Callable[[float], float]:
     """Simulink-style square wave starting high."""
     def f(t: float) -> float:
         return offset + (amplitude if (t * frequency) % 1.0 < 0.5 else -amplitude)
     f.__name__ = "square"
+    f.next_change = lambda t: (math.floor(t * frequency * 2.0) + 1) / (2.0 * frequency)
+    return f
+
+
+def piecewise(times: Sequence[float], values: Sequence[float], initial: float = 0.0) -> Callable[[float], float]:
+    """A piecewise-constant signal: ``values[i]`` from ``times[i]`` on (sorted
+    times), ``initial`` before the first. Useful as a trigger input."""
+    times = [float(x) for x in times]
+    values = [float(x) for x in values]
+    if len(times) != len(values):
+        raise ValueError("times and values must have the same length")
+
+    def f(t: float) -> float:
+        i = bisect.bisect_right(times, t)
+        return values[i - 1] if i > 0 else initial
+
+    def next_change(t: float) -> float:
+        i = bisect.bisect_right(times, t)
+        return times[i] if i < len(times) else math.inf
+
+    f.__name__ = "piecewise"
+    f.next_change = next_change
     return f
 
 
@@ -135,6 +165,7 @@ def step(time: float = 0.0, before: float = 0.0, after: float = 1.0) -> Callable
     def f(t: float) -> float:
         return after if t >= time else before
     f.__name__ = "step"
+    f.next_change = lambda t: time if t < time else math.inf
     return f
 
 
@@ -207,8 +238,9 @@ class Simulation:
             self._add(o)
 
     def connect(self, src: Any, dst: Port, name: str | None = None) -> None:
-        """Connect a source (output port, callable f(t) or constant) to an input port."""
-        if not isinstance(dst, Port) or dst.direction != "in":
+        """Connect a source (output port, callable f(t) or constant) to an input
+        port, or to a kernel trigger input (``kernel.trigger(i)``)."""
+        if not isinstance(dst, Port) or dst.direction not in ("in", "trigger"):
             raise TypeError("destination must be an input port, e.g. kernel.input(1)")
         if isinstance(src, Port):
             if src.direction != "out":
@@ -251,7 +283,10 @@ class Simulation:
         """
         if log_interval is None:
             log_interval = stop / 2000.0
-        to_kernel = [(s, d) for s, d in self._links if isinstance(d.owner, Kernel)]
+        to_kernel = [(s, d) for s, d in self._links
+                     if isinstance(d.owner, Kernel) and d.direction == "in"]
+        to_trigger = [(s, d) for s, d in self._links if d.direction == "trigger"]
+        triggered = [k for k in self.kernels if k.n_triggers > 0]
         to_plant = [(s, d) for s, d in self._links if isinstance(d.owner, Plant)]
         next_hit = {id(k): 0.0 for k in self.kernels}
         events: dict[str, list[KernelEvent]] = {k.name: [] for k in self.kernels}
@@ -279,6 +314,17 @@ class Simulation:
                     dt = k.run(t)
                     next_hit[id(k)] = t + dt
                     events[k.name].append(KernelEvent(t, list(k.outputs), k.schedule_values()))
+            # 2b. trigger inputs (as mdlZeroCrossings): an edge that invokes an
+            # idle handler makes the kernel run again now
+            for k in triggered:
+                vals = [0.0] * k.n_triggers
+                for s, d in to_trigger:
+                    if d.owner is k:
+                        vals[d.index - 1] = self._value(s, t, cache)
+                if k.update_triggers(t, vals):
+                    dt = k.run(t)
+                    next_hit[id(k)] = t + dt
+                    events[k.name].append(KernelEvent(t, list(k.outputs), k.schedule_values()))
             # 3. plant inputs (held until next instant)
             for s, d in to_plant:
                 plant_u[id(d.owner)][d.index - 1] = self._value(s, t, cache)
@@ -299,7 +345,9 @@ class Simulation:
             if log_interval > 0:
                 while next_log <= t:
                     next_log += log_interval
-            tn = min([stop] + list(next_hit.values()) + ([next_log] if log_interval > 0 else []))
+            changes = [s.next_change(t) for s, _ in to_trigger if hasattr(s, "next_change")]
+            tn = min([stop] + list(next_hit.values()) + changes +
+                     ([next_log] if log_interval > 0 else []))
             if tn > stop:
                 tn = stop
             for p in self.plants:

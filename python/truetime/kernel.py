@@ -64,6 +64,10 @@ class Kernel(KernelCore):
     compat_truetime2:
         Reproduce TrueTime 2.0 behaviour bug-for-bug where TrueTime 3 has
         fixed defects (used for validation against the original).
+    triggers, trigger_type:
+        Number of external trigger inputs (connect them to ``k.trigger(i)``)
+        and the edges that invoke their handlers: ``"rising"``, ``"falling"``
+        or ``"either"``.
     """
 
     def __new__(cls, inputs: int = 0, outputs: int = 0, policy: Any = "FP", cpus: int = 1,
@@ -71,7 +75,10 @@ class Kernel(KernelCore):
         return super().__new__(cls, inputs, outputs, policy, cpus, name)
 
     def __init__(self, inputs: int = 0, outputs: int = 0, policy: Any = "FP", cpus: int = 1,
-                 name: str = "kernel", context_switch: float = 0.0, compat_truetime2: bool = False):
+                 name: str = "kernel", context_switch: float = 0.0, compat_truetime2: bool = False,
+                 triggers: int = 0, trigger_type: str = "rising"):
+        if triggers > 0:
+            self.set_triggers(triggers, trigger_type)
         if context_switch > 0:
             self.set_context_switch_overhead(context_switch)
         if compat_truetime2:
@@ -89,6 +96,12 @@ class Kernel(KernelCore):
         if not 1 <= ch <= self.n_outputs:
             raise ValueError(f"{self.name}: output channel {ch} out of range 1..{self.n_outputs}")
         return Port(self, ch, "out")
+
+    def trigger(self, i: int) -> Port:
+        """External trigger input ``i`` (1-based) as a connectable port."""
+        if not 1 <= i <= self.n_triggers:
+            raise ValueError(f"{self.name}: trigger {i} out of range 1..{self.n_triggers}")
+        return Port(self, i, "trigger")
 
     # ------------------------------------------------------- code functions
     def _wrap(self, code: Callable, data: Any) -> Callable[[int], float]:
@@ -128,6 +141,17 @@ class Kernel(KernelCore):
     def create_handler(self, name: str, priority: float, code: Callable, data: Any = None) -> None:
         """Interrupt handler (``ttCreateHandler``); lower value = higher priority."""
         self._create_handler(name, priority, self._wrap(code, data))
+
+    def attach_hook(self, task: str, kind: Any, hook: Callable) -> None:
+        """Replace a kernel hook of ``task`` (``ttAttachHook``).
+
+        ``kind`` is ``tt.ARRIVAL``, ``RELEASE``, ``START``, ``SUSPEND``,
+        ``RESUME`` or ``FINISH`` (or its name). ``hook(k, task_name)`` runs
+        instead of the kernel's hook; call ``k.default_hook(kind, task_name)``
+        from it to keep the default behaviour.
+        """
+        kref = weakref.ref(self)
+        self._attach_hook(task, kind, lambda name: hook(kref(), name))
 
     def __repr__(self) -> str:
         return f"<truetime.Kernel {self.name!r} tasks={self.schedule_names()}>"

@@ -9,7 +9,9 @@
 #define S_FUNCTION_NAME oracle
 #include "ttkernel_core.cpp"
 
+#include <algorithm>
 #include <cmath>
+#include <new>
 #include <string>
 
 // ------------------------------------------------------------------
@@ -263,6 +265,36 @@ double var_pid_code(int seg, void *data) {
   }
 }
 
+// User hooks (ttAttachHook): replace kernel hooks, optionally calling the default
+static int nArrival = 0, nRelease = 0, nStart = 0, nSuspend = 0, nResume = 0, nFinish = 0;
+void arrival_alternating(UserTask *t) {  // every other job has the highest priority
+  rtsys->default_arrival(t);
+  nArrival++;
+  ttSetPriority((nArrival % 2) ? 0.5 : 4.0, t->name);
+}
+void release_counting(UserTask *t) { rtsys->default_release(t); nRelease++; }
+void start_counting(UserTask *t) { rtsys->default_start(t); nStart++; }
+void suspend_counting(UserTask *t) { rtsys->default_suspend(t); nSuspend++; }
+void resume_counting(UserTask *t) { rtsys->default_resume(t); nResume++; }
+void finish_only_counting(UserTask *) { nFinish++; }  // no default: no response-time log
+
+// External triggers: piecewise-constant inputs with edges at t0 + i*h
+struct EdgeSignal {
+  std::vector<double> times, levels;
+  double value(double t) const {
+    double v = 0.0;
+    for (size_t i = 0; i < times.size() && times[i] <= t; i++) v = levels[i];
+    return v;
+  }
+  double next(double t) const {
+    for (size_t i = 0; i < times.size(); i++) if (times[i] > t) return times[i];
+    return 1e30;
+  }
+};
+static std::vector<EdgeSignal> trigSignals;
+static int nCounter = 0;
+double counter_code(int seg, void *) { return seg == 1 ? (nCounter++, 0.0003) : FINISHED; }
+
 static void createLogs(const char *task) {
   ttCreateLog(task, 1, "resp", 2000);
   ttCreateLog(task, 2, "rel", 2000);
@@ -355,6 +387,35 @@ static bool initPhase2() {
     ttCreateTask("reporter", 0.004, mb_reporter_code, new int(0));
     ttSetPriority(2, "reporter");
     ttCreateJob("reporter");
+  } else if (scenario == "hooks") {
+    nplants = 3;
+    ttInitKernel(prioFP);
+    const double periods[] = {0.010, 0.007, 0.006};
+    const char *names[] = {"pid_task1", "pid_task2", "pid_task3"};
+    for (int i = 0; i < 3; i++) {
+      ttCreatePeriodicTask(names[i], 0.0, periods[i], pid_code1, newData(periods[i], i + 2, i + 1));
+      createLogs(names[i]);
+    }
+    ttSetPriority(2, "pid_task2");
+    ttSetPriority(1, "pid_task3");
+    ttAttachHook((char *)"pid_task1", ARRIVAL, arrival_alternating);
+    ttAttachHook((char *)"pid_task2", START, start_counting);
+    ttAttachHook((char *)"pid_task2", SUSPEND, suspend_counting);
+    ttAttachHook((char *)"pid_task2", RESUME, resume_counting);
+    ttAttachHook((char *)"pid_task2", FINISH, finish_only_counting);
+    ttAttachHook((char *)"pid_task3", RELEASE, release_counting);
+  } else if (scenario == "trigger") {
+    // Trigger 1 (both edges every 4 ms) samples for a PID task, as in servo4;
+    // trigger 2 (a 1 ms pulse every 3 ms) runs a handler at most every 5 ms
+    ttInitKernel(prioFP);
+    static int chan2 = 2;
+    ttCreateMailbox("Samples", 10);
+    ttCreateHandler("sampler", 1, sampler_code, &chan2);
+    ttAttachTriggerHandler(1, "sampler");
+    ttCreateTask("pid_task", 0.004, pid_code4, newData(0.004, 2, 1));
+    ttCreateHandler("counter", 2, counter_code);
+    ttAttachTriggerHandler(2, "counter", 0.005);
+    createLogs("pid_task");
   } else if (scenario == "cbs_soft" || scenario == "cbs_hard") {
     // examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
     // plus a PID controller in a fourth server that sometimes overruns its budget
@@ -502,7 +563,25 @@ int main(int argc, char **argv) {
   // Plants are decided by the scenario; allocate generously
   rtsys->nbrOfInputs = 4; rtsys->inputs = new double[4]();
   rtsys->nbrOfOutputs = 3; rtsys->outputs = new double[3]();
-  rtsys->triggers = new Trigger[0];
+  // Block mask: number and type of triggers. The trigger array is zero-filled,
+  // since Trigger's constructor leaves prevHit uninitialized.
+  int ntrig = 0;
+  if (scenario == "trigger") {
+    ntrig = 2;
+    rtsys->trigType = EITHER;
+    EdgeSignal s1, s2;
+    for (int i = 0; i <= 600; i++) { s1.times.push_back(0.0005 + i * 0.004); s1.levels.push_back(i % 2 ? -1.0 : 1.0); }
+    for (int i = 0; i <= 700; i++) {
+      s2.times.push_back(i * 0.003); s2.levels.push_back(1.0);
+      s2.times.push_back(i * 0.003 + 0.001); s2.levels.push_back(0.0);
+    }
+    trigSignals.push_back(s1);
+    trigSignals.push_back(s2);
+  }
+  rtsys->nbrOfTriggers = ntrig;
+  void *trigMem = calloc(ntrig + 1, sizeof(Trigger));
+  rtsys->triggers = new (trigMem) Trigger[ntrig];
+  rtsys->oldtriggerinputs = new double[ntrig + 1]();
 
   init();
   if (rtsys->error) { fprintf(stderr, "init error: %s\n", errbuf); return 1; }
@@ -517,22 +596,57 @@ int main(int argc, char **argv) {
   printf("t");
   for (int i = 0; i < nplants; i++) printf(",u%d", i + 1);
   printf(",sched\n");
-  while (t <= stop) {
-    rtsys->inputs[0] = reference(t);
-    for (int i = 0; i < nplants; i++) rtsys->inputs[i + 1] = plants[i].y;
-    rtsys->time = t;
+  // runKernel at t, as mdlOutputs, and print one trace row
+  auto kernelStep = [&](double t) -> bool {
     double timestep = runKernel(t);
-    if (rtsys->error) { fprintf(stderr, "kernel error at %g: %s\n", t, errbuf); return 1; }
+    if (rtsys->error) { fprintf(stderr, "kernel error at %g: %s\n", t, errbuf); return false; }
     rtsys->nextHit = t + timestep;
-
     printf("%.17g", t);
     for (int i = 0; i < nplants; i++) printf(",%.17g", rtsys->outputs[i]);
     scheduleValues(sched);
     printf(",");
     for (size_t k = 0; k < sched.size(); k++) printf("%s%g", k ? " " : "", sched[k]);
     printf("\n");
+    return true;
+  };
+  while (t <= stop) {
+    rtsys->inputs[0] = reference(t);
+    for (int i = 0; i < nplants; i++) rtsys->inputs[i + 1] = plants[i].y;
+    rtsys->time = t;
+    if (t >= rtsys->nextHit && !kernelStep(t)) return 1;
+    // Trigger part of mdlZeroCrossings: an invoked idle handler makes the
+    // kernel run again at once (nextHit = now)
+    for (int i = 0; i < ntrig; i++) {
+      Trigger *trig = &rtsys->triggers[i];
+      if (trig->handler == NULL) continue;
+      double input = trigSignals[i].value(t);
+      double oldinput = rtsys->oldtriggerinputs[i];
+      int event = 0;
+      switch (trig->state) {
+      case ZERO:
+        if (input > 0.0) { trig->state = POSITIVE; event = RISING; }
+        else if (input < 0.0) { trig->state = NEGATIVE; event = FALLING; }
+        break;
+      case NEGATIVE:
+        if ((input > 0.0 && oldinput <= 0.0) || (input == 0.0 && oldinput < 0.0)) { trig->state = POSITIVE; event = RISING; }
+        break;
+      case POSITIVE:
+        if ((input < 0.0 && oldinput >= 0.0) || (input == 0.0 && oldinput > 0.0)) { trig->state = NEGATIVE; event = FALLING; }
+        break;
+      }
+      if (event & rtsys->trigType) {
+        if (trig->minimumInterval <= 0.0 || rtsys->time - trig->prevHit >= trig->minimumInterval) {
+          invoke_task(trig->handler, trig->trigName);
+          if (trig->handler->nbrInvocations == 1) rtsys->nextHit = t;
+          trig->prevHit = rtsys->time;
+        }
+      }
+      rtsys->oldtriggerinputs[i] = input;
+    }
+    if (ntrig > 0 && t >= rtsys->nextHit && !kernelStep(t)) return 1;
 
     double tn = rtsys->nextHit;
+    for (int i = 0; i < ntrig; i++) tn = std::min(tn, trigSignals[i].next(t));
     if (tn > stop + 1e-9) break;
     for (int i = 0; i < nplants; i++) servoStep(plants[i], rtsys->outputs[i], tn - t);
     t = tn;
@@ -548,6 +662,11 @@ int main(int argc, char **argv) {
       printf("\n");
     }
   }
+  // Hook and trigger counters
+  if (scenario == "hooks")
+    printf("#count,arrival,%d\n#count,release,%d\n#count,start,%d\n#count,suspend,%d\n#count,resume,%d\n#count,finish,%d\n",
+           nArrival, nRelease, nStart, nSuspend, nResume, nFinish);
+  if (scenario == "trigger") printf("#count,counter,%d\n", nCounter);
   // CBS counters: periods, overruns
   for (DataNode *dn = (DataNode *)rtsys->cbsList->getFirst(); dn; dn = (DataNode *)dn->getNext()) {
     CBS *cbs = (CBS *)dn->data;

@@ -8,14 +8,16 @@
 //! scheduling, multicore, interrupt handlers, timers, mailboxes, overrun
 //! handlers, context-switch overhead and task logs (Phase 1), plus
 //! monitors with priority inheritance, events, semaphores, blocking
-//! mailboxes, and CBS and TBS servers (Phase 2).
+//! mailboxes, CBS and TBS servers, user hooks and external triggers
+//! (Phase 2).
 
 pub mod kernel;
 pub mod log;
 pub mod plant;
 
 pub use kernel::{
-    CodeFn, Kernel, Message, Policy, TaskState, TraceEvent, FINISHED, TIME_RESOLUTION,
+    CodeFn, Hook, HookFn, Kernel, Message, Policy, TaskState, TraceEvent, TriggerType, FINISHED,
+    TIME_RESOLUTION,
 };
 pub use log::LogType;
 pub use plant::{cosimulate, EventRecord, Lti, Plant};

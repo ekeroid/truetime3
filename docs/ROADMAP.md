@@ -19,6 +19,7 @@ holds the new code to the golden traces before any new features are added.
 - CBS and TBS servers (done: `cbs_soft`, `cbs_hard`, `tbs`), time-triggered dispatcher and
   slot shifting (`cbs.h`, `slotshifting.cpp`)
 - User hooks (`ttAttachHook`) and external triggers (rising and falling edges into handlers)
+  (done: `hooks`, `trigger`)
 - Clock offset and drift, `ttCurrentTime(new)`, and CPU scaling and DVS from tasks
 - Oracle scenarios: `examples/advanced_demos`
 

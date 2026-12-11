@@ -426,3 +426,49 @@ fn tbs_handler_runs_on_the_server_core() {
         assert!((resp - want).abs() < 1e-9, "compat={compat}: {resp}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Phase 2: external triggers
+// ---------------------------------------------------------------------
+
+#[test]
+fn first_trigger_edge_is_accepted() {
+    for compat in [false, true] {
+        let hits: Rc<RefCell<Vec<f64>>> = Rc::default();
+        let h2 = hits.clone();
+        let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+        k.set_compat_truetime2(compat);
+        k.set_triggers(1, truetime_core::TriggerType::Rising);
+        k.create_handler(
+            "h",
+            1.0,
+            Box::new(move |k: &mut Kernel, _| {
+                h2.borrow_mut().push(k.current_time());
+                FINISHED
+            }),
+        );
+        k.attach_trigger_handler(1, "h", 0.005);
+        // rising edges every 2 ms from t = 0.001
+        for i in 0..10 {
+            let t = 0.001 + 0.001 * i as f64;
+            let level = if i % 2 == 0 { 1.0 } else { 0.0 };
+            if k.update_triggers(t, &[level]) {
+                k.run(t).unwrap();
+            }
+        }
+        // Original: prevHit is uninitialized (0 in the oracle), so an edge
+        // before the minimum interval has passed since t = 0 is ignored, and
+        // the 5 ms spacing starts from the edge at 0.005 instead.
+        let want = if compat {
+            vec![0.005]
+        } else {
+            vec![0.001, 0.007]
+        };
+        let got: Vec<f64> = hits
+            .borrow()
+            .iter()
+            .map(|t| (t * 1e6).round() / 1e6)
+            .collect();
+        assert_eq!(got, want, "compat={compat}");
+    }
+}

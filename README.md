@@ -74,6 +74,12 @@ maps every `tt*` primitive to its new name.
   blocked readers and writers
 - Constant bandwidth servers, soft and hard (`create_cbs`, `attach_cbs`), and total
   bandwidth servers (`create_tbs`, `attach_tbs`), for EDF scheduling
+- User hooks (`attach_hook`, `default_hook`) that replace or extend the kernel's
+  arrival, release, start, suspend, resume and finish hooks
+- External triggers: `Kernel(..., triggers=n, trigger_type="rising")`, connect any
+  source to `k.trigger(i)` and attach a handler with `attach_trigger_handler`. Sources
+  that announce their jumps (`tt.piecewise`, `tt.step`, `tt.square_wave`, kernel outputs)
+  trigger at the exact edge time; other signals are sampled at the simulation instants
 
 A blocking call ends the code segment, as in TrueTime: the task resumes with the next
 segment (or the next `yield`) once it is woken.
@@ -82,7 +88,7 @@ segment (or the next `yield`) once it is woken.
 
 `tools/oracle` compiles the **unmodified TrueTime 2.0 kernel sources** against a small MEX
 shim, so no MATLAB is needed. It runs the servo and threeservos examples, and servo
-loops built around the Phase 2 primitives, in 20 scenarios:
+loops built around the Phase 2 primitives, in 22 scenarios:
 
 - FP, DM and EDF scheduling
 - `sleep_until` loops
@@ -100,6 +106,8 @@ loops built around the Phase 2 primitives, in 20 scenarios:
 - the compositional hierarchical scheduling demo (`examples/advanced_demos`) with soft and
   hard CBS, plus a controller that overruns its server budget: `cbs_soft`, `cbs_hard`
 - two jobs served by a TBS next to a control loop: `tbs`
+- user hooks that replace, extend or skip the default hooks: `hooks`
+- two external trigger inputs (both edges, and a minimum interval): `trigger`
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
 event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
@@ -157,6 +165,10 @@ golden tests use that mode.
    runs on the first core. It re-sorts the server core's ready queue while checking the
    first core's running task for non-preemptibility, so a non-preemptible task on the
    server core can be preempted. TrueTime 3 runs the handler on the server's core.
+10. **Minimum trigger interval.** The `Trigger` constructor does not initialize `prevHit`,
+    so the first edge of a trigger with a minimum interval is compared with an undefined
+    time. The oracle zero-fills it, so in compatibility mode edges are ignored until the
+    minimum interval has passed since t = 0. TrueTime 3 always accepts the first edge.
 
 Some simplifications of TrueTime 2.0 are kept as they are, since they are design choices
 rather than defects: priority inheritance is not transitive; `exit_monitor` drops all

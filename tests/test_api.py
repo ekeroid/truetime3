@@ -227,3 +227,87 @@ def test_blocking_call_from_handler_is_an_error():
     k.create_timer("t", 0.0, "h")
     with pytest.raises(RuntimeError, match="ttTake: No running user task"):
         k.run(0.0)
+
+
+def test_kernel_output_triggers_another_kernel():
+    """An analog output of one kernel as the trigger input of another."""
+    a = tt.Kernel(0, 1, name="a")
+
+    def toggler(k, d):
+        d.v = -d.v
+        k.analog_out(1, d.v)
+        yield 0.001
+
+    from types import SimpleNamespace
+    a.create_periodic_task("toggle", 0.002, 0.005, toggler, SimpleNamespace(v=-1.0))
+    b = tt.Kernel(0, 0, name="b", triggers=1, trigger_type="either")
+    hits = []
+
+    def handler(k, seg, d):
+        hits.append((round(k.current_time(), 9), k.get_invoker()))
+        return tt.FINISHED
+
+    b.create_handler("h", 1, handler)
+    b.attach_trigger_handler(1, "h")
+    sim = tt.Simulation()
+    sim.connect(a.output(1), b.trigger(1))
+    sim.run(0.02, log_interval=0)
+    assert hits == [(t, "trigger:1") for t in (0.002, 0.007, 0.012, 0.017)]
+
+
+def test_piecewise_trigger_with_minimum_interval():
+    k = tt.Kernel(0, 0, triggers=1)  # rising edges
+    hits = []
+    k.create_handler("h", 1, lambda k, seg, d: hits.append(round(k.current_time(), 9)) or tt.FINISHED)
+    k.attach_trigger_handler(1, "h", min_interval=0.003)
+    sim = tt.Simulation()
+    edges = [0.001 * i for i in range(1, 11)]
+    sim.connect(tt.piecewise(edges, [1.0, 0.0] * 5), k.trigger(1))
+    sim.run(0.012, log_interval=0)
+    # rising edges at 1, 3, 5, 7, 9 ms; at least 3 ms apart
+    assert hits == [0.001, 0.005, 0.009]
+
+
+def test_hooks_replace_and_extend_defaults():
+    k = tt.Kernel(0, 0)
+    seen = []
+    k.create_periodic_task("t", 0.0, 0.01, lambda k, seg, d: 0.002 if seg == 1 else tt.FINISHED)
+    k.create_log("t", tt.RESPONSE_TIME, 10)
+
+    def start(k, task):
+        k.default_hook(tt.START, task)
+        seen.append(("start", task, round(k.current_time(), 9)))
+
+    k.attach_hook("t", tt.START, start)
+    k.attach_hook("t", "finish", lambda k, task: seen.append(("finish", task)))
+    t = 0.0
+    while t < 0.025:
+        t += k.run(t)
+    assert seen[:2] == [("start", "t", 0.0), ("finish", "t")]
+    assert k.log_values("t", tt.RESPONSE_TIME) == []  # the default finish hook never ran
+
+
+def test_exception_in_hook_propagates():
+    k = tt.Kernel(0, 0)
+    k.create_periodic_task("t", 0.0, 0.01, lambda k, seg, d: tt.FINISHED)
+
+    def bad(k, task):
+        raise KeyError("boom in hook")
+
+    k.attach_hook("t", tt.ARRIVAL, bad)
+    with pytest.raises(KeyError, match="boom in hook"):
+        k.run(0.0)
+
+
+def test_hook_and_trigger_errors():
+    k = tt.Kernel(0, 0, triggers=1)
+    with pytest.raises(ValueError):
+        k.attach_hook("t", "teardown", lambda k, t: None)
+    with pytest.raises(RuntimeError, match="Non-existent task"):
+        k.attach_hook("nope", tt.START, lambda k, t: None)
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        k.attach_trigger_handler(2, "h")
+    with pytest.raises(ValueError, match="trigger 2 out of range"):
+        k.trigger(2)
+    with pytest.raises(ValueError):
+        tt.Kernel(0, 0, triggers=1, trigger_type="sideways")

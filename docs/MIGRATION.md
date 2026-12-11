@@ -43,6 +43,21 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `ttSetCBSParameters` / `ttGetCBSBudget` / `ttGetCBSPeriod` | `k.set_cbs_parameters(cbs, budget, period)` / `k.get_cbs_budget(cbs)` / `k.get_cbs_period(cbs)` |
 | `ttGetCBSPeriods` / `ttGetCBSOverruns` | `k.get_cbs_periods(cbs)` / `k.get_cbs_overruns(cbs)` |
 | `ttCreateTBS(name, Us)` / `ttAttachTBS(task, tbs)` | `k.create_tbs(name, utilization)` / `k.attach_tbs(task, tbs)` (set the task's WCET first) |
+| `ttAttachHook(task, ID, hook)` | `k.attach_hook(task, tt.START, hook)` with `hook(k, task_name)`; IDs `tt.ARRIVAL`, `RELEASE`, `START`, `SUSPEND`, `RESUME`, `FINISH` (or their names) |
+| `rtsys->default_start(task)` etc. in a hook | `k.default_hook(tt.START, task_name)` |
+| Trigger inputs and trigger type of the kernel block | `Kernel(..., triggers=n, trigger_type="rising" / "falling" / "either")`, then `sim.connect(source, k.trigger(i))` |
+| `ttAttachTriggerHandler(nbr, handler[, minint])` | `k.attach_trigger_handler(nbr, handler, min_interval=0.0)` |
+
+## External triggers
+
+The kernel block's trigger port was checked by Simulink at every major time step. In
+TrueTime 3 the `Simulation` feeds the trigger inputs at every simulation instant, and a
+source that defines `next_change(t)` adds its jumps as instants. `tt.piecewise(times,
+values)`, `tt.step` and `tt.square_wave` do, and kernel outputs only change at kernel
+events anyway, so their edges invoke the handler at the exact time. A continuous plant
+output that crosses zero is detected at the next instant (use `log_interval` to bound the
+delay). Without a `Simulation`, call `k.update_triggers(t, values)` yourself and run the
+kernel at `t` when it returns True.
 
 ## Blocking primitives
 
@@ -67,7 +82,5 @@ Blocking primitives can only be called from tasks. `notify`, `notify_all`, `give
 ## Not yet available (see ROADMAP)
 
 - Time-triggered dispatch and slot shifting
-- Custom hooks
 - `ttCallBlockSystem` (call any Python function instead)
 - Network blocks, wireless, battery and clock drift
-- External triggers

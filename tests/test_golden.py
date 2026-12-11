@@ -417,26 +417,105 @@ def build_phase2(k, scenario, gen):
             k.attach_tbs(name, "server")
         for name in ("ctrl", "aper1", "aper2"):
             create_logs(k, name)
+    elif scenario == "hooks":
+        counts = k.counts = {}
+
+        def count(name):
+            counts[name] = counts.get(name, 0) + 1
+            return counts[name]
+
+        for i, period in enumerate([0.010, 0.007, 0.006]):
+            name = f"pid_task{i + 1}"
+            k.create_periodic_task(name, 0.0, period, pid_job if gen else pid_code1,
+                                   pid_data(period, i + 2, i + 1))
+            create_logs(k, name)
+        k.set_priority(2, "pid_task2")
+        k.set_priority(1, "pid_task3")
+
+        def alternating(k, task):  # every other job has the highest priority
+            k.default_hook(tt.ARRIVAL, task)
+            k.set_priority(0.5 if count("arrival") % 2 else 4.0, task)
+
+        def counting(kind, name):
+            def hook(k, task):
+                k.default_hook(kind, task)
+                count(name)
+            return hook
+
+        k.attach_hook("pid_task1", tt.ARRIVAL, alternating)
+        k.attach_hook("pid_task2", tt.START, counting(tt.START, "start"))
+        k.attach_hook("pid_task2", "suspend", counting(tt.SUSPEND, "suspend"))
+        k.attach_hook("pid_task2", tt.RESUME, counting(tt.RESUME, "resume"))
+        k.attach_hook("pid_task2", tt.FINISH, lambda k, task: count("finish"))  # no response log
+        k.attach_hook("pid_task3", tt.RELEASE, counting(tt.RELEASE, "release"))
+    elif scenario == "trigger":
+        counts = k.counts = {"counter": 0}
+        k.create_mailbox("Samples", 10)
+
+        def sampler(k, seg, _):
+            if seg == 1:
+                k.try_post("Samples", k.analog_in(2))
+                k.create_job("pid_task")
+                return 0.0002
+            return tt.FINISHED
+
+        def pid4(k, seg, d):
+            if seg == 1:
+                pidcalc(d, k.analog_in(d.rChan), k.try_fetch("Samples"))
+                return 0.0018
+            k.analog_out(d.uChan, d.u)
+            return tt.FINISHED
+
+        def counter(k, seg, _):
+            if seg == 1:
+                counts["counter"] += 1
+                return 0.0003
+            return tt.FINISHED
+
+        k.create_handler("sampler", 1, sampler)
+        k.attach_trigger_handler(1, "sampler")
+        k.create_task("pid_task", 0.004, pid4, pid_data(0.004, 2, 1))
+        k.create_handler("counter", 2, counter)
+        k.attach_trigger_handler(2, "counter", min_interval=0.005)
+        create_logs(k, "pid_task")
     else:
         raise ValueError(scenario)
 
 
+def trigger_sources():
+    """Trigger inputs of the `trigger` scenario: both edges of a 4 ms square
+    wave from 0.5 ms, and a 1 ms pulse every 3 ms (same edges as the oracle)."""
+    s1 = tt.piecewise([0.0005 + i * 0.004 for i in range(601)], [-1.0 if i % 2 else 1.0 for i in range(601)])
+    t2, v2 = [], []
+    for i in range(701):
+        t2 += [i * 0.003, i * 0.003 + 0.001]
+        v2 += [1.0, 0.0]
+    return s1, tt.piecewise(t2, v2)
+
+
 PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox", "cbs_soft", "cbs_hard",
-          "tbs"]
+          "tbs", "hooks", "trigger"]
 
 
 def build(scenario, style="classic"):
     if scenario in PHASE2:
-        k = tt.Kernel(2, 1, "EDF" if scenario.startswith(("cbs", "tbs")) else "FP",
+        n = 3 if scenario == "hooks" else 1
+        k = tt.Kernel(n + 1, n, "EDF" if scenario.startswith(("cbs", "tbs")) else "FP",
                       cpus=2 if scenario == "mon_multicore" else 1,
                       context_switch=0.0001 if scenario == "mon_pi_cs" else 0.0,
-                      compat_truetime2=True)
+                      compat_truetime2=True,
+                      triggers=2 if scenario == "trigger" else 0, trigger_type="either")
         build_phase2(k, scenario, style == "generator")
-        plant = tt.LTIPlant.from_tf([1000], [1, 1, 0], name="servo1")
         sim = tt.Simulation()
         sim.connect(tt.square_wave(1.0), k.input(1), name="r")
-        sim.connect(plant.output(1), k.input(2))
-        sim.connect(k.output(1), plant.input(1))
+        for i in range(n):
+            plant = tt.LTIPlant.from_tf([1000], [1, 1, 0], name=f"servo{i + 1}")
+            sim.connect(plant.output(1), k.input(i + 2))
+            sim.connect(k.output(i + 1), plant.input(1))
+        if scenario == "trigger":
+            s1, s2 = trigger_sources()
+            sim.connect(s1, k.trigger(1), name="trig1")
+            sim.connect(s2, k.trigger(2), name="trig2")
         return k, sim
     three = scenario.startswith("three_")
     policy = "DM" if scenario in ("three_dm", "three_nonpreempt", "three_multicore") else (
@@ -501,16 +580,18 @@ def build(scenario, style="classic"):
 
 
 def load(scenario):
-    rows, logs, cbs = [], {}, {}
+    rows, logs, cbs, counts = [], {}, {}, {}
     for line in (GOLDEN / f"{scenario}.csv").read_text().splitlines()[1:]:
         cols = line.split(",")
         if line.startswith("#log"):
             logs[(cols[1], int(cols[2]))] = [float(c) for c in cols[3:]]
         elif line.startswith("#cbs"):
             cbs[cols[1]] = [int(c) for c in cols[2:]]
+        elif line.startswith("#count"):
+            counts[cols[1]] = int(cols[2])
         else:
             rows.append(cols)
-    return rows, logs, cbs
+    return rows, logs, cbs, counts
 
 
 SCENARIOS = ["servo1", "servo1cs", "servo3", "servo4", "three_dm", "three_edf", "three_edf_kill",
@@ -519,7 +600,7 @@ SCENARIOS = ["servo1", "servo1cs", "servo3", "servo4", "three_dm", "three_edf", 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_golden(scenario):
-    rows, logs, cbs = load(scenario)
+    rows, logs, cbs, counts = load(scenario)
     k, sim = build(scenario)
     res = sim.run(2.0, log_interval=0)
     ev = res.kernel_events["kernel"]
@@ -535,12 +616,14 @@ def test_golden(scenario):
         assert k.log_values(task, lt) == want, f"log {task} {lt}"
     for name, want in cbs.items():
         assert [k.get_cbs_periods(name), k.get_cbs_overruns(name)] == want, f"CBS {name}"
+    for name, want in counts.items():
+        assert k.counts.get(name, 0) == want, f"count {name}"
 
 
 @pytest.mark.parametrize("scenario", ["servo1", "servo1cs", "servo3", "three_dm", "three_edf"] + PHASE2)
 def test_golden_generator_style(scenario):
     """Generator-style code functions give the identical schedule."""
-    rows, _, _ = load(scenario)
+    rows = load(scenario)[0]
     k, sim = build(scenario, style="generator")
     ev = sim.run(2.0, log_interval=0).kernel_events["kernel"]
     assert [float(r[0]) for r in rows] == [e.time for e in ev]

@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use truetime_core as core;
-use truetime_core::{CodeFn, LogType, Policy, TaskState};
+use truetime_core::{CodeFn, Hook, HookFn, LogType, Policy, TaskState, TriggerType};
 
 thread_local! {
     /// The kernel whose code function is currently executing, as handed to
@@ -35,6 +35,27 @@ fn state_name(s: TaskState) -> &'static str {
         TaskState::Running => "running",
         TaskState::Waiting => "waiting",
     }
+}
+
+fn hook_kind(kind: &Bound<'_, PyAny>) -> PyResult<Hook> {
+    let h = if let Ok(n) = kind.extract::<i32>() {
+        Hook::from_number(n)
+    } else {
+        match kind.extract::<String>()?.to_ascii_lowercase().as_str() {
+            "arrival" => Some(Hook::Arrival),
+            "release" => Some(Hook::Release),
+            "start" => Some(Hook::Start),
+            "suspend" => Some(Hook::Suspend),
+            "resume" => Some(Hook::Resume),
+            "finish" => Some(Hook::Finish),
+            _ => None,
+        }
+    };
+    h.ok_or_else(|| {
+        PyValueError::new_err(
+            "hook must be ARRIVAL, RELEASE, START, SUSPEND, RESUME or FINISH (0..5)",
+        )
+    })
 }
 
 fn log_type(n: i32) -> PyResult<LogType> {
@@ -110,6 +131,20 @@ impl KernelCore {
                     k.set_error(msg);
                     core::FINISHED
                 }
+            }
+        })
+    }
+
+    fn make_hook(&self, f: Py<PyAny>) -> HookFn {
+        let err = self.err.clone();
+        Box::new(move |k: &mut core::Kernel, task: &str| {
+            let prev = ACTIVE.with(|a| a.replace(k as *mut core::Kernel));
+            let res = Python::attach(|py| f.bind(py).call1((task,)).map(|_| ()));
+            ACTIVE.with(|a| a.set(prev));
+            if let Err(e) = res {
+                let msg = Python::attach(|py| e.to_string() + &traceback(py, &e));
+                *err.borrow_mut() = Some(e);
+                k.set_error(format!("{msg}\nIn hook of task '{task}'"));
             }
         })
     }
@@ -519,6 +554,65 @@ impl KernelCore {
     fn attach_tbs(&self, task: &str, tbs: &str) -> PyResult<()> {
         self.k().attach_tbs(task, tbs);
         self.check()
+    }
+
+    // ---------------- user hooks and external triggers ----------------
+
+    fn _attach_hook(&self, task: &str, kind: &Bound<'_, PyAny>, hook: Py<PyAny>) -> PyResult<()> {
+        let kind = hook_kind(kind)?;
+        let h = self.make_hook(hook);
+        self.k().attach_hook(task, kind, h);
+        self.check()
+    }
+    /// Run the kernel's default hook for `task` (e.g. from a user hook).
+    fn default_hook(&self, kind: &Bound<'_, PyAny>, task: &str) -> PyResult<()> {
+        let kind = hook_kind(kind)?;
+        self.k().default_hook(kind, task);
+        self.check()
+    }
+    /// Number of trigger inputs and the edges that fire them
+    /// ("rising", "falling" or "either").
+    #[pyo3(signature = (n, trigger_type="rising"))]
+    fn set_triggers(&self, n: usize, trigger_type: &str) -> PyResult<()> {
+        let kind = match trigger_type.to_ascii_lowercase().as_str() {
+            "rising" => TriggerType::Rising,
+            "falling" => TriggerType::Falling,
+            "either" | "both" => TriggerType::Either,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "trigger_type must be 'rising', 'falling' or 'either'",
+                ))
+            }
+        };
+        self.k().set_triggers(n, kind);
+        Ok(())
+    }
+    #[getter]
+    fn n_triggers(&self) -> usize {
+        self.k().n_triggers()
+    }
+    #[pyo3(signature = (number, handler, min_interval=0.0))]
+    fn attach_trigger_handler(
+        &self,
+        number: usize,
+        handler: &str,
+        min_interval: f64,
+    ) -> PyResult<()> {
+        self.k()
+            .attach_trigger_handler(number, handler, min_interval);
+        self.check()
+    }
+    /// Feed the trigger inputs at time t; returns True if the kernel must
+    /// run at t (an idle handler was invoked).
+    fn update_triggers(&self, t: f64, values: Vec<f64>) -> PyResult<bool> {
+        if values.len() != self.k().n_triggers() {
+            return Err(PyValueError::new_err(format!(
+                "expected {} trigger values",
+                self.k().n_triggers()
+            )));
+        }
+        let r = self.k().update_triggers(t, &values);
+        self.check().map(|_| r)
     }
 
     fn get_invoker(&self) -> Option<String> {

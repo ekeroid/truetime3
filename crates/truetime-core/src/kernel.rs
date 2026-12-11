@@ -28,6 +28,60 @@ pub type Message = Box<dyn Any>;
 /// ([`FINISHED`]) when the job is done.
 pub type CodeFn = Box<dyn FnMut(&mut Kernel, i32) -> f64>;
 
+/// A user hook (`ttAttachHook`): called with the kernel and the task name.
+pub type HookFn = Box<dyn FnMut(&mut Kernel, &str)>;
+
+/// The task hooks that [`Kernel::attach_hook`] can replace (same numbering
+/// as TrueTime's ARRIVAL ... FINISH).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hook {
+    Arrival = 0,
+    Release = 1,
+    Start = 2,
+    Suspend = 3,
+    Resume = 4,
+    Finish = 5,
+}
+
+impl Hook {
+    pub fn from_number(n: i32) -> Option<Self> {
+        match n {
+            0 => Some(Self::Arrival),
+            1 => Some(Self::Release),
+            2 => Some(Self::Start),
+            3 => Some(Self::Suspend),
+            4 => Some(Self::Resume),
+            5 => Some(Self::Finish),
+            _ => None,
+        }
+    }
+}
+
+/// Which edges of the external trigger inputs invoke their handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerType {
+    Rising = 1,
+    Falling = 2,
+    Either = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerState {
+    Zero,
+    Negative,
+    Positive,
+}
+
+struct Trigger {
+    handler: Option<usize>,
+    min_interval: f64,
+    /// Time of the last accepted edge (`None` before the first one).
+    prev_hit: Option<f64>,
+    name: String,
+    state: TriggerState,
+    old_input: f64,
+}
+
 /// Custom priority function (smaller value = higher priority).
 pub type PrioFn = Box<dyn Fn(&UserTask) -> f64>;
 
@@ -83,6 +137,8 @@ enum HookImpl {
     Default,
     Cbs,
     Tbs,
+    /// Index into `Kernel::user_hooks`.
+    User(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -329,6 +385,9 @@ pub struct Kernel {
     cbss: Vec<Cbs>,
     tbss: Vec<Tbs>,
     tmp_q: Vec<Node>,
+    user_hooks: Vec<Option<HookFn>>,
+    triggers: Vec<Trigger>,
+    trigger_type: TriggerType,
 
     context_switch_time: f64,
     context_sim_time: f64,
@@ -388,6 +447,9 @@ impl Kernel {
             cbss: Vec::new(),
             tbss: Vec::new(),
             tmp_q: Vec::new(),
+            user_hooks: Vec::new(),
+            triggers: Vec::new(),
+            trigger_type: TriggerType::Rising,
             context_switch_time: 0.0,
             context_sim_time: 0.0,
             kernel_handler: None,
@@ -953,6 +1015,20 @@ impl Kernel {
         self.procs[p].user().unwrap().hooks
     }
 
+    fn call_user_hook(&mut self, i: usize, p: usize) {
+        let Some(mut f) = self.user_hooks[i].take() else {
+            fail!(
+                self,
+                "Hook of task '{}' called recursively",
+                self.procs[p].name
+            );
+            return;
+        };
+        let name = self.procs[p].name.clone();
+        f(self, &name);
+        self.user_hooks[i] = Some(f);
+    }
+
     fn hook_runkernel(&mut self, p: usize, duration: f64) {
         match self.hooks(p).runkernel {
             HookImpl::Cbs => self.cbs_runkernel(p, duration),
@@ -963,35 +1039,41 @@ impl Kernel {
         match self.hooks(p).arrival {
             HookImpl::Cbs => self.cbs_arrival(p),
             HookImpl::Tbs => self.tbs_arrival(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
             HookImpl::Default => self.default_arrival(p),
         }
     }
     fn hook_release(&mut self, p: usize) {
         match self.hooks(p).release {
-            HookImpl::Default | HookImpl::Cbs | HookImpl::Tbs => self.default_release(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
+            _ => self.default_release(p),
         }
     }
     fn hook_start(&mut self, p: usize) {
         match self.hooks(p).start {
             HookImpl::Cbs => self.cbs_start(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
             _ => self.default_start(p),
         }
     }
     fn hook_suspend(&mut self, p: usize) {
         match self.hooks(p).suspend {
             HookImpl::Cbs => self.cbs_suspend(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
             _ => self.default_suspend(p),
         }
     }
     fn hook_resume(&mut self, p: usize) {
         match self.hooks(p).resume {
             HookImpl::Cbs => self.cbs_resume(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
             _ => self.default_resume(p),
         }
     }
     fn hook_finish(&mut self, p: usize) {
         match self.hooks(p).finish {
             HookImpl::Cbs => self.cbs_finish(p),
+            HookImpl::User(i) => self.call_user_hook(i, p),
             _ => self.default_finish(p),
         }
     }
@@ -2527,5 +2609,161 @@ impl Kernel {
             }
         }
         self.procs[t].user_mut().unwrap().hooks.arrival = HookImpl::Tbs;
+    }
+
+    // ------------------------------------------------------------------
+    // User hooks
+    // ------------------------------------------------------------------
+
+    /// `ttAttachHook`: replace a hook of `task` by `hook`, which is called
+    /// with the kernel and the task name. The kernel's own hook is not run
+    /// unless `hook` calls [`Kernel::default_hook`]. (As in TrueTime, the
+    /// run-kernel hook cannot be replaced.)
+    pub fn attach_hook(&mut self, task: &str, kind: Hook, hook: HookFn) {
+        let Some(t) = self.task_or_fail(task, "ttAttachHook") else {
+            return;
+        };
+        let i = self.user_hooks.len();
+        self.user_hooks.push(Some(hook));
+        let hooks = &mut self.procs[t].user_mut().unwrap().hooks;
+        let slot = match kind {
+            Hook::Arrival => &mut hooks.arrival,
+            Hook::Release => &mut hooks.release,
+            Hook::Start => &mut hooks.start,
+            Hook::Suspend => &mut hooks.suspend,
+            Hook::Resume => &mut hooks.resume,
+            Hook::Finish => &mut hooks.finish,
+        };
+        *slot = HookImpl::User(i);
+    }
+
+    /// Run the kernel's default hook for `task` (`rtsys->default_*` in
+    /// TrueTime), e.g. from a user hook that extends it.
+    pub fn default_hook(&mut self, kind: Hook, task: &str) {
+        let Some(t) = self.task_or_fail(task, "default_hook") else {
+            return;
+        };
+        match kind {
+            Hook::Arrival => self.default_arrival(t),
+            Hook::Release => self.default_release(t),
+            Hook::Start => self.default_start(t),
+            Hook::Suspend => self.default_suspend(t),
+            Hook::Resume => self.default_resume(t),
+            Hook::Finish => self.default_finish(t),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // External triggers
+    // ------------------------------------------------------------------
+
+    /// Number of external trigger inputs and which edges they react to
+    /// (block mask parameters of the TrueTime kernel block).
+    pub fn set_triggers(&mut self, n: usize, kind: TriggerType) {
+        self.triggers = (1..=n)
+            .map(|i| Trigger {
+                handler: None,
+                min_interval: 0.0,
+                prev_hit: None,
+                name: format!("trigger:{i}"),
+                state: TriggerState::Zero,
+                old_input: 0.0,
+            })
+            .collect();
+        self.trigger_type = kind;
+    }
+
+    pub fn n_triggers(&self) -> usize {
+        self.triggers.len()
+    }
+
+    /// `ttAttachTriggerHandler(number, handler, minimumInterval)`: invoke
+    /// `handler` on edges of trigger input `number` (1-based), at most once
+    /// per `min_interval` seconds.
+    pub fn attach_trigger_handler(&mut self, number: usize, handler: &str, min_interval: f64) {
+        if number < 1 || number > self.triggers.len() {
+            fail!(
+                self,
+                "ttAttachTriggerHandler: trigger number out of bounds!"
+            );
+            return;
+        }
+        if self.triggers[number - 1].handler.is_some() {
+            fail!(
+                self,
+                "ttAttachTriggerHandler: A handler is already attached to trigger {number}!"
+            );
+            return;
+        }
+        let Some(h) = self.find_handler(handler) else {
+            fail!(
+                self,
+                "ttAttachTriggerHandler: Non-existent interrupt handler '{handler}'!"
+            );
+            return;
+        };
+        let trig = &mut self.triggers[number - 1];
+        trig.min_interval = min_interval;
+        trig.handler = Some(h);
+    }
+
+    /// Feed the trigger inputs at time `t` (what `mdlZeroCrossings` did).
+    /// Edges invoke the attached handlers. Returns true if the kernel must
+    /// run at `t`, because a handler that was idle has been invoked.
+    pub fn update_triggers(&mut self, t: f64, values: &[f64]) -> bool {
+        self.time = t;
+        let mut run_now = false;
+        for i in 0..self.triggers.len() {
+            let Some(h) = self.triggers[i].handler else {
+                continue;
+            };
+            let input = values.get(i).copied().unwrap_or(0.0);
+            let trig = &mut self.triggers[i];
+            let old = trig.old_input;
+            let mut event = 0;
+            match trig.state {
+                TriggerState::Zero => {
+                    if input > 0.0 {
+                        trig.state = TriggerState::Positive;
+                        event = TriggerType::Rising as i32;
+                    } else if input < 0.0 {
+                        trig.state = TriggerState::Negative;
+                        event = TriggerType::Falling as i32;
+                    }
+                }
+                TriggerState::Negative => {
+                    if (input > 0.0 && old <= 0.0) || (input == 0.0 && old < 0.0) {
+                        trig.state = TriggerState::Positive;
+                        event = TriggerType::Rising as i32;
+                    }
+                }
+                TriggerState::Positive => {
+                    if (input < 0.0 && old >= 0.0) || (input == 0.0 && old > 0.0) {
+                        trig.state = TriggerState::Negative;
+                        event = TriggerType::Falling as i32;
+                    }
+                }
+            }
+            if event & self.trigger_type as i32 != 0 {
+                // FIX: TrueTime 2.0 never initializes `prevHit`, so the first
+                // edge is compared with an undefined time. Compat mode uses 0
+                // (zeroed memory); otherwise the first edge is always accepted.
+                let prev = trig.prev_hit.unwrap_or(if self.compat_tt2 {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                });
+                if trig.min_interval <= 0.0 || self.time - prev >= trig.min_interval {
+                    let name = trig.name.clone();
+                    self.invoke_task(h, &name);
+                    if self.procs[h].nbr_invocations == 1 {
+                        run_now = true;
+                    }
+                    self.triggers[i].prev_hit = Some(self.time);
+                }
+            }
+            self.triggers[i].old_input = input;
+        }
+        run_now
     }
 }

@@ -3,9 +3,121 @@
 //! (see tools/oracle). Scenarios are the servo and threeservos examples.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use truetime_core::{cosimulate, CodeFn, Kernel, LogType, Plant, Policy, FINISHED};
+use truetime_core::{
+    cosimulate, CodeFn, EventRecord, Hook, Kernel, LogType, Plant, Policy, TriggerType, FINISHED,
+};
+
+thread_local! {
+    /// Counters written by hooks and handlers (`#count` lines in the golden traces).
+    static COUNTS: RefCell<BTreeMap<String, i32>> = RefCell::default();
+}
+
+fn count(name: &str) -> i32 {
+    COUNTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let n = c.entry(name.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    })
+}
+
+/// Piecewise-constant trigger input with edges at `times`.
+struct EdgeSignal {
+    times: Vec<f64>,
+    levels: Vec<f64>,
+}
+
+impl EdgeSignal {
+    fn value(&self, t: f64) -> f64 {
+        let mut v = 0.0;
+        for (&et, &l) in self.times.iter().zip(&self.levels) {
+            if et > t {
+                break;
+            }
+            v = l;
+        }
+        v
+    }
+    fn next(&self, t: f64) -> f64 {
+        self.times
+            .iter()
+            .copied()
+            .find(|&et| et > t)
+            .unwrap_or(1e30)
+    }
+}
+
+/// The trigger inputs of the `trigger` scenario (same edges as the oracle).
+fn trigger_signals() -> Vec<EdgeSignal> {
+    let mut s1 = EdgeSignal {
+        times: vec![],
+        levels: vec![],
+    };
+    for i in 0..=600 {
+        s1.times.push(0.0005 + i as f64 * 0.004);
+        s1.levels.push(if i % 2 == 1 { -1.0 } else { 1.0 });
+    }
+    let mut s2 = EdgeSignal {
+        times: vec![],
+        levels: vec![],
+    };
+    for i in 0..=700 {
+        s2.times.push(i as f64 * 0.003);
+        s2.levels.push(1.0);
+        s2.times.push(i as f64 * 0.003 + 0.001);
+        s2.levels.push(0.0);
+    }
+    vec![s1, s2]
+}
+
+/// Like `cosimulate`, plus the trigger inputs: at each instant the kernel
+/// runs if it is due, then the triggers are fed (mdlZeroCrossings), and the
+/// kernel runs again if that invoked an idle handler.
+fn cosimulate_triggers(
+    k: &mut Kernel,
+    plants: &mut [Servo],
+    trig: &[EdgeSignal],
+    stop: f64,
+) -> Vec<EventRecord> {
+    let mut t = 0.0;
+    let mut next_hit = 0.0;
+    let mut recs = vec![];
+    while t <= stop {
+        k.set_input(1, reference(t)[0]);
+        for (i, p) in plants.iter().enumerate() {
+            k.set_input(i + 2, p.output()[0]);
+        }
+        let step = |k: &mut Kernel, recs: &mut Vec<EventRecord>| {
+            let dt = k.run(t).expect("simulation");
+            recs.push(EventRecord {
+                time: t,
+                outputs: k.outputs().to_vec(),
+                schedule: k.schedule_values(),
+            });
+            t + dt
+        };
+        if t >= next_hit {
+            next_hit = step(k, &mut recs);
+        }
+        let values: Vec<f64> = trig.iter().map(|s| s.value(t)).collect();
+        if k.update_triggers(t, &values) {
+            next_hit = step(k, &mut recs);
+        }
+        let tn = trig.iter().map(|s| s.next(t)).fold(next_hit, f64::min);
+        if tn > stop + 1e-9 {
+            break;
+        }
+        let u = k.outputs().to_vec();
+        for (i, p) in plants.iter_mut().enumerate() {
+            p.step(&u[i..i + 1], tn - t);
+        }
+        t = tn;
+    }
+    recs
+}
 
 /// DC servo 1000/(s(s+1)), exact ZOH, same arithmetic as the oracle.
 #[derive(Default)]
@@ -197,6 +309,33 @@ fn var_pid_code(mut d: Pid) -> CodeFn {
             k.analog_out(d.u_chan, d.u);
             FINISHED
         }
+    })
+}
+
+fn pid_code4(mut d: Pid) -> CodeFn {
+    Box::new(move |k: &mut Kernel, seg| match seg {
+        1 => {
+            let r = k.analog_in(d.r_chan);
+            let y = *k.try_fetch("Samples").unwrap().downcast::<f64>().unwrap();
+            d.calc(r, y);
+            0.0018
+        }
+        _ => {
+            k.analog_out(d.u_chan, d.u);
+            FINISHED
+        }
+    })
+}
+
+fn sampler_code() -> CodeFn {
+    Box::new(|k: &mut Kernel, seg| match seg {
+        1 => {
+            let y = k.analog_in(2);
+            k.try_post("Samples", Box::new(y));
+            k.create_job("pid_task");
+            0.0002
+        }
+        _ => FINISHED,
     })
 }
 
@@ -577,6 +716,80 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
                 create_logs(k, t);
             }
         }
+        "hooks" => {
+            let periods = [0.010, 0.007, 0.006];
+            let names = ["pid_task1", "pid_task2", "pid_task3"];
+            for i in 0..3 {
+                let d = Pid::new(periods[i], i + 2, i + 1);
+                k.create_periodic_task(names[i], 0.0, periods[i], pid_code1(d));
+                create_logs(k, names[i]);
+            }
+            k.set_priority(2.0, Some("pid_task2"));
+            k.set_priority(1.0, Some("pid_task3"));
+            // every other job of pid_task1 has the highest priority
+            k.attach_hook(
+                "pid_task1",
+                Hook::Arrival,
+                Box::new(|k: &mut Kernel, task: &str| {
+                    k.default_hook(Hook::Arrival, task);
+                    let n = count("arrival");
+                    k.set_priority(if n % 2 == 1 { 0.5 } else { 4.0 }, Some(task));
+                }),
+            );
+            for (kind, name) in [
+                (Hook::Start, "start"),
+                (Hook::Suspend, "suspend"),
+                (Hook::Resume, "resume"),
+            ] {
+                k.attach_hook(
+                    "pid_task2",
+                    kind,
+                    Box::new(move |k: &mut Kernel, task: &str| {
+                        k.default_hook(kind, task);
+                        count(name);
+                    }),
+                );
+            }
+            // no default finish hook: no response-time log
+            k.attach_hook(
+                "pid_task2",
+                Hook::Finish,
+                Box::new(|_k: &mut Kernel, _task: &str| {
+                    count("finish");
+                }),
+            );
+            k.attach_hook(
+                "pid_task3",
+                Hook::Release,
+                Box::new(|k: &mut Kernel, task: &str| {
+                    k.default_hook(Hook::Release, task);
+                    count("release");
+                }),
+            );
+        }
+        "trigger" => {
+            // Trigger 1 (both edges every 4 ms) samples for a PID task, as in servo4;
+            // trigger 2 (a 1 ms pulse every 3 ms) runs a handler at most every 5 ms
+            k.set_triggers(2, TriggerType::Either);
+            k.create_mailbox("Samples", 10);
+            k.create_handler("sampler", 1.0, sampler_code());
+            k.attach_trigger_handler(1, "sampler", 0.0);
+            k.create_task("pid_task", 0.004, pid_code4(Pid::new(0.004, 2, 1)));
+            k.create_handler(
+                "counter",
+                2.0,
+                Box::new(|_k: &mut Kernel, seg| {
+                    if seg == 1 {
+                        count("counter");
+                        0.0003
+                    } else {
+                        FINISHED
+                    }
+                }),
+            );
+            k.attach_trigger_handler(2, "counter", 0.005);
+            create_logs(k, "pid_task");
+        }
         _ => panic!("unknown scenario {scenario}"),
     }
 }
@@ -589,11 +802,15 @@ fn build(scenario: &str, compat: bool) -> (Kernel, usize) {
         } else {
             Policy::FixedPriority
         };
-        let mut k = Kernel::with_cpus(2, 1, policy, cpus);
+        let mut k = if scenario == "hooks" {
+            Kernel::new(4, 3, policy)
+        } else {
+            Kernel::with_cpus(2, 1, policy, cpus)
+        };
         k.set_compat_truetime2(compat);
         build_phase2(&mut k, scenario);
         assert!(!k.has_error(), "init error: {:?}", k.take_error());
-        return (k, 1);
+        return (k, if scenario == "hooks" { 3 } else { 1 });
     }
     let three = scenario.starts_with("three_");
     let policy = match scenario {
@@ -724,9 +941,14 @@ fn run_and_compare(scenario: &str) {
         scenario
     ))
     .expect("golden trace");
+    COUNTS.with(|c| c.borrow_mut().clear());
     let (mut k, n) = build(scenario, true);
     let mut plants: Vec<Servo> = (0..n).map(|_| Servo::default()).collect();
-    let recs = cosimulate(&mut k, &mut plants, &reference, 2.0).expect("simulation");
+    let recs = if scenario == "trigger" {
+        cosimulate_triggers(&mut k, &mut plants, &trigger_signals(), 2.0)
+    } else {
+        cosimulate(&mut k, &mut plants, &reference, 2.0).expect("simulation")
+    };
 
     let lines: Vec<&str> = golden
         .lines()
@@ -789,6 +1011,18 @@ fn run_and_compare(scenario: &str) {
                 lt
             );
         }
+    }
+
+    // Hook and handler counters
+    for line in golden.lines().filter(|l| l.starts_with("#count")) {
+        let cols: Vec<&str> = line.split(',').collect();
+        let got = COUNTS.with(|c| c.borrow().get(cols[1]).copied().unwrap_or(0));
+        assert_eq!(
+            cols[2].parse::<i32>().unwrap(),
+            got,
+            "{scenario}: count {}",
+            cols[1]
+        );
     }
 
     // CBS counters
@@ -884,4 +1118,14 @@ fn golden_cbs_hard() {
 #[test]
 fn golden_tbs() {
     run_and_compare("tbs");
+}
+
+// Phase 2: user hooks and external triggers
+#[test]
+fn golden_user_hooks() {
+    run_and_compare("hooks");
+}
+#[test]
+fn golden_external_triggers() {
+    run_and_compare("trigger");
 }
