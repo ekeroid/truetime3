@@ -504,6 +504,16 @@ def build_phase2(k, scenario, gen):
 
         k.create_handler("dvs", 1, dvs)
         k.create_periodic_timer("dvs_timer", 0.0507, 0.1, "dvs")
+    elif scenario == "ttdisp":
+        # After examples/advanced_demos/time_triggered_dispatcher: tasks 1-3 run in
+        # the slots of an offline table (1 ms slots), waste3 under EDF in the free ones
+        k.create_periodic_task("ctrl", 0.0, 0.006, pid_job if gen else pid_code1, pid_data(0.006, 2, 1))
+        k.create_periodic_task("waste1", 0.0, 0.006, busy(0.001))
+        k.create_periodic_task("waste2", 0.0, 0.008, busy(0.001))
+        k.create_periodic_task("waste3", 0.0, 0.007, busy(0.002))
+        k.create_time_triggered_dispatcher("Off_Sched", 0.001, [1, 1, 2, 3, 0, 0])
+        for name in ("ctrl", "waste2", "waste3"):
+            create_logs(k, name)
     else:
         raise ValueError(scenario)
 
@@ -524,13 +534,13 @@ def trigger_sources():
 
 PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox", "cbs_soft", "cbs_hard",
           "tbs", "hooks", "trigger", "clock_slow", "clock_fast", "clock_sync",
-          "dvs"]
+          "dvs", "ttdisp"]
 
 
 def build(scenario, style="classic"):
     if scenario in PHASE2:
         n = 3 if scenario == "hooks" else 1
-        k = tt.Kernel(n + 1, n, "EDF" if scenario.startswith(("cbs", "tbs")) else "FP",
+        k = tt.Kernel(n + 1, n, "EDF" if scenario.startswith(("cbs", "tbs", "ttdisp")) else "FP",
                       cpus=2 if scenario == "mon_multicore" else 1,
                       context_switch=0.0001 if scenario == "mon_pi_cs" else 0.0,
                       compat_truetime2=True,

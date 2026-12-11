@@ -835,6 +835,18 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
             );
             k.create_periodic_timer("dvs_timer", 0.0507, 0.1, "dvs");
         }
+        "ttdisp" => {
+            // After examples/advanced_demos/time_triggered_dispatcher: tasks 1-3 run in
+            // the slots of an offline table (1 ms slots), waste3 under EDF in the free ones
+            k.create_periodic_task("ctrl", 0.0, 0.006, pid_code1(Pid::new(0.006, 2, 1)));
+            k.create_periodic_task("waste1", 0.0, 0.006, busy(0.001));
+            k.create_periodic_task("waste2", 0.0, 0.008, busy(0.001));
+            k.create_periodic_task("waste3", 0.0, 0.007, busy(0.002));
+            k.create_time_triggered_dispatcher("Off_Sched", 0.001, &[1, 1, 2, 3, 0, 0]);
+            for t in ["ctrl", "waste2", "waste3"] {
+                create_logs(k, t);
+            }
+        }
         _ => panic!("unknown scenario {scenario}"),
     }
 }
@@ -842,7 +854,7 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
 fn build(scenario: &str, compat: bool) -> (Kernel, usize) {
     if !scenario.starts_with("three_") && !scenario.starts_with("servo") {
         let cpus = if scenario == "mon_multicore" { 2 } else { 1 };
-        let policy = if scenario.starts_with("cbs_") || scenario == "tbs" {
+        let policy = if scenario.starts_with("cbs_") || scenario == "tbs" || scenario == "ttdisp" {
             Policy::EarliestDeadlineFirst
         } else {
             Policy::FixedPriority
@@ -1191,4 +1203,10 @@ fn golden_clock_sync() {
 #[test]
 fn golden_cpu_scaling_from_handler() {
     run_and_compare("dvs");
+}
+
+// Phase 2: time-triggered dispatcher
+#[test]
+fn golden_time_triggered_dispatcher() {
+    run_and_compare("ttdisp");
 }

@@ -46,6 +46,7 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `ttSetCBSParameters` / `ttGetCBSBudget` / `ttGetCBSPeriod` | `k.set_cbs_parameters(cbs, budget, period)` / `k.get_cbs_budget(cbs)` / `k.get_cbs_period(cbs)` |
 | `ttGetCBSPeriods` / `ttGetCBSOverruns` | `k.get_cbs_periods(cbs)` / `k.get_cbs_overruns(cbs)` |
 | `ttCreateTBS(name, Us)` / `ttAttachTBS(task, tbs)` | `k.create_tbs(name, utilization)` / `k.attach_tbs(task, tbs)` (set the task's WCET first) |
+| `ttCreateTimeTriggeredDispatcher(name, slot, table)` / `ttAttachTimeTriggeredDispatcher` | `k.create_time_triggered_dispatcher(name, slot_length, table)` / `k.attach_time_triggered_dispatcher(task, name)` (table entries are task numbers in creation order, 0 for a free slot) |
 | `ttAttachHook(task, ID, hook)` | `k.attach_hook(task, tt.START, hook)` with `hook(k, task_name)`; IDs `tt.ARRIVAL`, `RELEASE`, `START`, `SUSPEND`, `RESUME`, `FINISH` (or their names) |
 | `rtsys->default_start(task)` etc. in a hook | `k.default_hook(tt.START, task_name)` |
 | Trigger inputs and trigger type of the kernel block | `Kernel(..., triggers=n, trigger_type="rising" / "falling" / "either")`, then `sim.connect(source, k.trigger(i))` |
@@ -92,6 +93,6 @@ Blocking primitives can only be called from tasks. `notify`, `notify_all`, `give
 
 ## Not yet available (see ROADMAP)
 
-- Time-triggered dispatch and slot shifting
+- Slot shifting (`ttEnableSlotShifting`, `ttSetTaskCriticality`)
 - `ttCallBlockSystem` (call any Python function instead)
 - Network blocks, wireless and battery

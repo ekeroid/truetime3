@@ -447,6 +447,19 @@ static bool initPhase2() {
     createLogs("pid_task");
     ttCreateHandler("dvs", 1, dvs_code);
     ttCreatePeriodicTimer("dvs_timer", 0.0507, 0.1, "dvs");
+  } else if (scenario == "ttdisp") {
+    // After examples/advanced_demos/time_triggered_dispatcher: tasks 1-3 run in
+    // the slots of an offline table (1 ms slots), waste3 under EDF in the free ones
+    ttInitKernel(prioEDF);
+    ttCreatePeriodicTask("ctrl", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));
+    ttCreatePeriodicTask("waste1", 0.0, 0.006, busy_code, new double(0.001));
+    ttCreatePeriodicTask("waste2", 0.0, 0.008, busy_code, new double(0.001));
+    ttCreatePeriodicTask("waste3", 0.0, 0.007, busy_code, new double(0.002));
+    double tseq[] = {1, 1, 2, 3, 0, 0};
+    ttCreateTimeTriggeredDispatcher("Off_Sched", 0.001, tseq, 6);
+    createLogs("ctrl");
+    createLogs("waste2");
+    createLogs("waste3");
   } else if (scenario == "cbs_soft" || scenario == "cbs_hard") {
     // examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
     // plus a PID controller in a fourth server that sometimes overruns its budget

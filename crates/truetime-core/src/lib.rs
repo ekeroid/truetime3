@@ -8,8 +8,8 @@
 //! scheduling, multicore, interrupt handlers, timers, mailboxes, overrun
 //! handlers, context-switch overhead and task logs (Phase 1), plus
 //! monitors with priority inheritance, events, semaphores, blocking
-//! mailboxes, CBS and TBS servers, user hooks, external triggers, and
-//! clock offset and drift (Phase 2).
+//! mailboxes, CBS and TBS servers, a time-triggered dispatcher, user
+//! hooks, external triggers, and clock offset and drift (Phase 2).
 
 pub mod kernel;
 pub mod log;

@@ -84,6 +84,7 @@ maps every `tt*` primitive to its new name.
   clock from a task with `k.current_time(new_time)`. Timers, periods and deadlines follow
   the kernel's local clock, while logs and schedule traces stay in simulation time. Drivers
   should advance to `k.next_hit` (the Python `Simulation` does)
+- Time-triggered dispatch from an offline slot table (`create_time_triggered_dispatcher`)
 
 A blocking call ends the code segment, as in TrueTime: the task resumes with the next
 segment (or the next `yield`) once it is woken.
@@ -92,7 +93,7 @@ segment (or the next `yield`) once it is woken.
 
 `tools/oracle` compiles the **unmodified TrueTime 2.0 kernel sources** against a small MEX
 shim, so no MATLAB is needed. It runs the servo and threeservos examples, and servo
-loops built around the Phase 2 primitives, in 26 scenarios:
+loops built around the Phase 2 primitives, in 27 scenarios:
 
 - FP, DM and EDF scheduling
 - `sleep_until` loops
@@ -115,6 +116,8 @@ loops built around the Phase 2 primitives, in 26 scenarios:
 - a control loop on a slow clock with an offset, a fast clock, and a drifting clock that a
   handler sets back with `ttCurrentTime(newTime)`: `clock_slow`, `clock_fast`, `clock_sync`
 - CPU speed changes from a handler (`cpuscaling`, as for DVS): `dvs`
+- the time-triggered dispatcher demo (`examples/advanced_demos`) with a controller in the
+  table and an EDF task in the free slots: `ttdisp`
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
 event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
@@ -183,9 +186,15 @@ golden tests use that mode.
     late (by 1 % at a drift of -0.01); with a fast clock the kernel is invoked again and
     again before the segment ends, and the segment ends about 1e-13 s early. TrueTime 3
     converts only timer wake-ups to simulation time.
+12. **Time-triggered slot numbers.** The dispatcher computes the slot number as
+    `(int)((float)(time / slotLength))`. Single precision cannot represent slot numbers
+    above 2^24 (4.7 hours of 1 ms slots), so later slots are taken from the wrong table
+    entry. TrueTime 3 rounds in double precision.
 
 Some simplifications of TrueTime 2.0 are kept as they are, since they are design choices
-rather than defects: priority inheritance is not transitive; `exit_monitor` drops all
+rather than defects: a job of a time-triggered task released in another task's slot runs
+at once (with the highest priority) until the next slot boundary; priority inheritance is
+not transitive; `exit_monitor` drops all
 inherited priority even when the task still holds another monitor; a task moved from an
 event to its monitor's queue by `notify` does not raise the holder's priority; and the
 monitor of a killed job stays held.

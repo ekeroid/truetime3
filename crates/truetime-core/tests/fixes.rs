@@ -549,3 +549,31 @@ fn set_current_time_shifts_local_clock_only() {
         .collect();
     assert_eq!(starts, [0.0, 0.01, 0.02, 0.025, 0.035]);
 }
+
+// ---------------------------------------------------------------------
+// Phase 2: time-triggered dispatcher
+// ---------------------------------------------------------------------
+
+#[test]
+fn dispatcher_slot_numbers_beyond_single_precision() {
+    for compat in [false, true] {
+        let mut k = Kernel::new(0, 0, Policy::FixedPriority);
+        k.set_compat_truetime2(compat);
+        // 1 s slots, and a clock that starts at slot 2^24 + 1 (an odd slot)
+        k.set_clock(16_777_217.0, 0.0);
+        k.create_task("a", 10.0, work(0.5));
+        k.create_task("b", 10.0, work(0.5));
+        k.create_time_triggered_dispatcher("d", 1.0, &[1, 2]);
+        k.create_job("a");
+        k.create_job("b");
+        run_clocked(&mut k, 0.1);
+        // Slot 2^24 + 1 belongs to task 2 ("b"). Original: (float) rounds the
+        // slot number to 2^24, so task 1 runs instead.
+        let first = if compat { "a" } else { "b" };
+        assert_eq!(
+            entered(&k, first, TaskState::Running),
+            [0.0],
+            "compat={compat}"
+        );
+    }
+}

@@ -20,7 +20,7 @@ for s in servo1 servo1cs servo3 servo4 three_dm three_edf three_edf_kill three_e
          three_nonpreempt three_multicore three_wcet \
          mon_pi mon_pi_cs mon_multicore mon_event sem mbox \
          cbs_soft cbs_hard tbs hooks trigger \
-         clock_slow clock_fast clock_sync dvs; do
+         clock_slow clock_fast clock_sync dvs ttdisp; do
   "$BUILD/oracle" "$s" 2.0 > "$ROOT/golden/$s.csv"
   echo "golden/$s.csv"
 done

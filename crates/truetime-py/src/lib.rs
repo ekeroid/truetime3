@@ -571,6 +571,25 @@ impl KernelCore {
         self.check()
     }
 
+    // ---------------- time-triggered dispatcher ----------------
+
+    /// Run the tasks with the identifiers in `table` (1-based creation
+    /// order; 0 = free slot) one slot of `slot_length` each, cyclically.
+    fn create_time_triggered_dispatcher(
+        &self,
+        name: &str,
+        slot_length: f64,
+        table: Vec<i32>,
+    ) -> PyResult<()> {
+        self.k()
+            .create_time_triggered_dispatcher(name, slot_length, &table);
+        self.check()
+    }
+    fn attach_time_triggered_dispatcher(&self, task: &str, dispatcher: &str) -> PyResult<()> {
+        self.k().attach_time_triggered_dispatcher(task, dispatcher);
+        self.check()
+    }
+
     // ---------------- user hooks and external triggers ----------------
 
     fn _attach_hook(&self, task: &str, kind: &Bound<'_, PyAny>, hook: Py<PyAny>) -> PyResult<()> {

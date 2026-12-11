@@ -128,6 +128,8 @@ enum ListId {
     WriterQ(usize),
     /// Scratch queue for re-sorting a ready queue (sorted by priority).
     TmpQ,
+    /// Jobs of a time-triggered dispatcher waiting for their slot (FIFO).
+    DispatcherQ(usize),
 }
 
 /// Which implementation a task hook uses (`ttAttachCBS`, `ttAttachTBS`
@@ -193,6 +195,7 @@ pub struct UserTask {
     exec_log_acc: f64,
     cbs: Option<usize>,
     tbs: Option<usize>,
+    ttdisp: Option<usize>,
     hooks: Hooks,
 }
 
@@ -336,6 +339,17 @@ struct Cbs {
     affinity: Option<usize>,
 }
 
+/// A time-triggered dispatcher (timetriggereddispatcher.h).
+struct TtDispatcher {
+    name: String,
+    slot_length: f64,
+    affinity: Option<usize>,
+    /// Task identifier per slot (0 = free slot).
+    table: Vec<i32>,
+    tmp_q: Vec<Node>,
+    slot_timer: usize,
+}
+
 /// A total bandwidth server (tbs.h).
 struct Tbs {
     name: String,
@@ -393,6 +407,7 @@ pub struct Kernel {
     semaphores: Vec<Semaphore>,
     cbss: Vec<Cbs>,
     tbss: Vec<Tbs>,
+    ttdisps: Vec<TtDispatcher>,
     tmp_q: Vec<Node>,
     user_hooks: Vec<Option<HookFn>>,
     triggers: Vec<Trigger>,
@@ -459,6 +474,7 @@ impl Kernel {
             semaphores: Vec::new(),
             cbss: Vec::new(),
             tbss: Vec::new(),
+            ttdisps: Vec::new(),
             tmp_q: Vec::new(),
             user_hooks: Vec::new(),
             triggers: Vec::new(),
@@ -900,6 +916,7 @@ impl Kernel {
             ListId::ReaderQ(i) => &mut self.mailboxes[i].reader_q,
             ListId::WriterQ(i) => &mut self.mailboxes[i].writer_q,
             ListId::TmpQ => &mut self.tmp_q,
+            ListId::DispatcherQ(i) => &mut self.ttdisps[i].tmp_q,
         }
     }
 
@@ -913,6 +930,7 @@ impl Kernel {
             ListId::ReaderQ(i) => &self.mailboxes[i].reader_q,
             ListId::WriterQ(i) => &self.mailboxes[i].writer_q,
             ListId::TmpQ => &self.tmp_q,
+            ListId::DispatcherQ(i) => &self.ttdisps[i].tmp_q,
         }
     }
 
@@ -937,7 +955,10 @@ impl Kernel {
     fn insert_sorted(&mut self, l: ListId, n: Node) {
         if matches!(
             l,
-            ListId::SemaphoreQ(_) | ListId::ReaderQ(_) | ListId::WriterQ(_)
+            ListId::SemaphoreQ(_)
+                | ListId::ReaderQ(_)
+                | ListId::WriterQ(_)
+                | ListId::DispatcherQ(_)
         ) {
             self.list_mut(l).push(n);
             self.set_list(n, Some(l));
@@ -980,13 +1001,17 @@ impl Kernel {
     /// The priority function of the policy (`rtsys->prioFcn`), ignoring
     /// any priority raised by inheritance.
     fn prio_fcn(&self, u: &UserTask) -> f64 {
+        // A task of a time-triggered dispatcher has the highest priority in
+        // its slot; a task served by a CBS inherits the server deadline (EDF)
         match &self.policy {
+            Policy::FixedPriority if u.ttdisp.is_some() => 0.0,
             Policy::FixedPriority => u.priority,
+            Policy::DeadlineMonotonic if u.ttdisp.is_some() => 0.0,
             Policy::DeadlineMonotonic => u.deadline,
-            // A task served by a CBS inherits the deadline of the server
-            Policy::EarliestDeadlineFirst => match u.cbs {
-                Some(c) => self.cbss[c].ds,
-                None => u.abs_deadline,
+            Policy::EarliestDeadlineFirst => match (u.cbs, u.ttdisp) {
+                (Some(c), _) => self.cbss[c].ds,
+                (None, Some(_)) => 0.0,
+                (None, None) => u.abs_deadline,
             },
             Policy::Custom(f) => f(u),
         }
@@ -1566,6 +1591,7 @@ impl Kernel {
             exec_log_acc: 0.0,
             cbs: None,
             tbs: None,
+            ttdisp: None,
             hooks: Hooks::default(),
         };
         let idx = self.procs.len();
@@ -2835,5 +2861,171 @@ impl Kernel {
             self.triggers[i].old_input = input;
         }
         run_now
+    }
+
+    // ------------------------------------------------------------------
+    // Time-triggered dispatcher
+    // ------------------------------------------------------------------
+
+    /// Dispatcher handler, run at every slot boundary: only the task of the
+    /// current slot stays in the ready queue.
+    fn tt_dispatch_code(&mut self, d: usize) -> f64 {
+        let aff = self.ttdisps[d].affinity.unwrap_or(0);
+        let n = self.ttdisps[d].table.len();
+        let x = self.time / self.ttdisps[d].slot_length;
+        let slot = if self.compat_tt2 {
+            // `(int)((float)(time/slotLength)) % size` in the original
+            ((x as f32) as i32 as usize) % n
+        } else {
+            // FIX: the single-precision cast cannot represent slot numbers
+            // above 2^24 (4.7 hours of 1 ms slots), so later slots are
+            // dispatched from the wrong table entry.
+            (x.round() as usize) % n
+        };
+        // Remove all tasks of the dispatcher from the ready queue
+        for node in self.ready_qs[aff].clone() {
+            let p = self.proc_of(node);
+            if self.procs[p].user().is_some_and(|u| u.ttdisp == Some(d)) {
+                self.move_to_list(node, ListId::DispatcherQ(d));
+            }
+        }
+        let id = self.ttdisps[d].table[slot];
+        if id > 0 {
+            // Select the task of this slot, if it has a job
+            let pick = self.ttdisps[d]
+                .tmp_q
+                .iter()
+                .copied()
+                .find(|&node| self.procs[self.proc_of(node)].user().unwrap().id == id as usize);
+            if let Some(node) = pick {
+                self.move_to_list(node, ListId::ReadyQ(aff));
+            }
+        }
+        // Schedule dispatcher timer for next slot
+        let tm = self.ttdisps[d].slot_timer;
+        self.timers[tm].time = self.time + self.ttdisps[d].slot_length;
+        self.move_to_list(Node::Timer(tm), ListId::TimeQ);
+        FINISHED
+    }
+
+    /// `ttCreateTimeTriggeredDispatcher(name, slotLength, table)`: run the
+    /// tasks named by their identifiers (1-based creation order) in `table`,
+    /// one slot of `slot_length` each, cyclically; 0 is a free slot. The
+    /// tasks in the table are attached to the dispatcher.
+    pub fn create_time_triggered_dispatcher(
+        &mut self,
+        name: &str,
+        slot_length: f64,
+        table: &[i32],
+    ) {
+        let what = "ttCreateTimeTriggeredDispatcher";
+        if name.is_empty() {
+            fail!(self, "{what}: Name should be a non-empty string!");
+            return;
+        }
+        if self.ttdisps.iter().any(|d| d.name == name) {
+            fail!(
+                self,
+                "{what}: Name of TimeTriggeredDispatcher Object not unique!"
+            );
+            return;
+        }
+        if table.is_empty() {
+            fail!(self, "{what}: The scheduling table is empty!");
+            return;
+        }
+        // Check for invalid task identifiers
+        for &id in table {
+            if id > 0 && id as usize > self.tasks.len() {
+                fail!(self, "Task identifier {id} not found!");
+                return;
+            } else if id < 0 {
+                fail!(
+                    self,
+                    "Task identifiers must be greater than 0. No negative integers allowed."
+                );
+                return;
+            }
+        }
+        let d = self.ttdisps.len();
+        let h = self.add_server_handler(
+            "ttdispatcher",
+            Box::new(move |k: &mut Kernel, _| k.tt_dispatch_code(d)),
+        );
+        let slot_timer = self.add_timer("ttdispatcher".into(), 0.0, h, slot_length, true);
+        self.ttdisps.push(TtDispatcher {
+            name: name.to_string(),
+            slot_length,
+            affinity: None,
+            table: table.to_vec(),
+            tmp_q: Vec::new(),
+            slot_timer,
+        });
+        self.move_to_list(Node::Timer(slot_timer), ListId::TimeQ);
+        // Attach the tasks in the table to the dispatcher
+        for t in self.tasks.clone() {
+            let id = self.procs[t].user().unwrap().id as i32;
+            if table.contains(&id) {
+                let tname = self.procs[t].name.clone();
+                self.attach_time_triggered_dispatcher(&tname, name);
+            }
+        }
+        // Make sure that other dispatchers on the same core do not overlap
+        let aff = self.ttdisps[d].affinity;
+        for (i, other) in self.ttdisps.iter().enumerate() {
+            if i == d || other.affinity != aff {
+                continue;
+            }
+            let msg = if other.table.len() != table.len() {
+                "All TTDispatchers must have same scheduling table lengths!"
+            } else if (other.slot_length - slot_length).abs() > 1e-10_f32 as f64 {
+                "All TTDispatchers must have same slot lengths."
+            } else if other.table.iter().zip(table).any(|(&a, &b)| a > 0 && b > 0) {
+                "Two tasks can not execute on a single processor at the same time."
+            } else {
+                continue;
+            };
+            fail!(self, "{msg}");
+            return;
+        }
+    }
+
+    /// `ttAttachTimeTriggeredDispatcher` (done by
+    /// [`Kernel::create_time_triggered_dispatcher`] for the tasks in its table).
+    pub fn attach_time_triggered_dispatcher(&mut self, task: &str, dispatcher: &str) {
+        let what = "ttAttachTimeTriggeredDispatcher";
+        let Some(t) = self.task_or_fail(task, what) else {
+            return;
+        };
+        if self.procs[t].user().unwrap().hooks.arrival != HookImpl::Default {
+            fail!(
+                self,
+                "{what}: Unable to attach task {task} to {dispatcher} time-triggered dispatcher. It is already attached to some scheduler/dispatcher!"
+            );
+            return;
+        }
+        let Some(d) = self.ttdisps.iter().position(|x| x.name == dispatcher) else {
+            fail!(
+                self,
+                "{what}: Non-existent time-triggered dispatcher '{dispatcher}'"
+            );
+            return;
+        };
+        let aff = self.procs[t].affinity;
+        match self.ttdisps[d].affinity {
+            Some(a) if a != aff => {
+                fail!(
+                    self,
+                    "{what}: Time-triggered dispatcher class '{dispatcher}' already has affinity to core {a}"
+                );
+                return;
+            }
+            _ => {
+                self.ttdisps[d].affinity = Some(aff);
+                let h = self.timers[self.ttdisps[d].slot_timer].target;
+                self.procs[h].affinity = aff;
+            }
+        }
+        self.procs[t].user_mut().unwrap().ttdisp = Some(d);
     }
 }
