@@ -1,7 +1,8 @@
 # TrueTime 3
 
-A MATLAB-free successor to **TrueTime 2.0** (Cervin, Henriksson, Ohlin; Department of
-Automatic Control, Lund University). TrueTime 3 co-simulates real-time kernels,
+A MATLAB-free successor to **TrueTime 2.0** by Anton Cervin, Dan Henriksson and
+Martin Ohlin (Department of Automatic Control, Lund University). See
+[AUTHORS.md](AUTHORS.md) for full credits and how to cite TrueTime. TrueTime 3 co-simulates real-time kernels,
 networks (planned) and continuous plant dynamics, so you can study how task
 scheduling, execution times and communication delays affect control performance.
 
@@ -117,6 +118,14 @@ tests/                 pytest: golden traces through Python, API tests
 tools/oracle           TrueTime 2.0 oracle (MEX shim + driver) and build script
 golden/                golden traces from the original kernel
 ```
+
+## Credits and citation
+
+TrueTime was created at the Department of Automatic Control, Lund University. The
+TrueTime 2.0 Reference Manual is by Anton Cervin, Dan Henriksson and Martin Ohlin. The
+main TrueTime publication is by Anton Cervin, Dan Henriksson, Bo Lincoln, Johan Eker and
+Karl-Erik Årzén (IEEE Control Systems Magazine, 2003); please cite it when you use this
+software. See [AUTHORS.md](AUTHORS.md).
 
 ## License
 
