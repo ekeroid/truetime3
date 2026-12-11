@@ -121,7 +121,8 @@ golden/                golden traces from the original kernel
 
 ## Credits and citation
 
-TrueTime was created at the Department of Automatic Control, Lund University. The
+TrueTime was created at the Department of Automatic Control, Lund University, by its
+developers Martin Hast, Martin Ohlin, Dan Henriksson, Anton Cervin and Johan Eker. The
 TrueTime 2.0 Reference Manual is by Anton Cervin, Dan Henriksson and Martin Ohlin. The
 main TrueTime publication is by Anton Cervin, Dan Henriksson, Bo Lincoln, Johan Eker and
 Karl-Erik Årzén (IEEE Control Systems Magazine, 2003); please cite it when you use this

@@ -19,9 +19,13 @@ As listed on the TrueTime homepage
   "How Does Control Timing Affect Performance? Analysis and Simulation of Timing Using
   Jitterbug and TrueTime," *IEEE Control Systems Magazine*, 23(3):16–30, June 2003.
 
-**Contributors**
-- The homepage also has a list of contributors to TrueTime, in reverse chronological order.
-  Their names could not be retrieved automatically and are still to be added here.
+**Developers** (listed on the homepage as the people who have contributed to TrueTime, in
+reverse chronological order)
+- Martin Hast
+- Martin Ohlin
+- Dan Henriksson
+- Anton Cervin
+- Johan Eker
 
 TrueTime 2.0 source code: Copyright (c) 2016 Lund University. It is distributed under the
 GNU General Public License v3 or later.
