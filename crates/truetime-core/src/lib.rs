@@ -7,8 +7,8 @@
 //! (`runKernel`) with fixed-priority, deadline-monotonic, EDF and custom
 //! scheduling, multicore, interrupt handlers, timers, mailboxes, overrun
 //! handlers, context-switch overhead and task logs (Phase 1), plus
-//! monitors with priority inheritance, events, semaphores and blocking
-//! mailboxes (Phase 2).
+//! monitors with priority inheritance, events, semaphores, blocking
+//! mailboxes, and CBS and TBS servers (Phase 2).
 
 pub mod kernel;
 pub mod log;

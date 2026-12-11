@@ -382,16 +382,53 @@ def build_phase2(k, scenario, gen):
         k.create_task("reporter", 0.004, reporter, SimpleNamespace(n=0))
         k.set_priority(2, "reporter")
         k.create_job("reporter")
+    elif scenario in ("cbs_soft", "cbs_hard"):
+        # examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
+        # plus a PID controller in a fourth server that sometimes overruns its budget
+        def waste(k, d):
+            yield 0.001
+
+        def var_pid(k, d):  # every third job takes 3 ms instead of 2 ms
+            pidcalc(d, k.analog_in(d.rChan), k.analog_in(d.yChan))
+            d.job += 1
+            yield 0.003 if d.job % 3 == 0 else 0.002
+            k.analog_out(d.uChan, d.u)
+
+        servers = {"waste1": "part1", "waste2": "part1", "waste3": "part2", "waste4": "part2",
+                   "waste5": "part3"}
+        for name, period in zip(servers, [0.006, 0.012, 0.006, 0.012, 0.024]):
+            k.create_periodic_task(name, 0.0, period, waste if gen else busy(0.001))
+        for name in ("part1", "part2", "part3"):
+            k.create_cbs(name, 0.002, 0.006)
+        for task, server in servers.items():
+            k.attach_cbs(task, server)
+        d = pid_data(0.006, 2, 1)
+        d.job = 0
+        k.create_periodic_task("ctrl", 0.0, 0.006, var_pid, d)
+        k.create_cbs("part4", 0.0025, 0.006, hard=scenario == "cbs_hard")
+        k.attach_cbs("ctrl", "part4")
+        create_logs(k, "ctrl")
+    elif scenario == "tbs":
+        k.create_periodic_task("ctrl", 0.0, 0.006, pid_job if gen else pid_code1, pid_data(0.006, 2, 1))
+        k.create_tbs("server", 0.4)
+        for name, start, period, c in [("aper1", 0.001, 0.0035, 0.0008), ("aper2", 0.0005, 0.005, 0.0006)]:
+            k.create_periodic_task(name, start, period, busy(c))
+            k.set_wcet(c, name)
+            k.attach_tbs(name, "server")
+        for name in ("ctrl", "aper1", "aper2"):
+            create_logs(k, name)
     else:
         raise ValueError(scenario)
 
 
-PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox"]
+PHASE2 = ["mon_pi", "mon_pi_cs", "mon_multicore", "mon_event", "sem", "mbox", "cbs_soft", "cbs_hard",
+          "tbs"]
 
 
 def build(scenario, style="classic"):
     if scenario in PHASE2:
-        k = tt.Kernel(2, 1, "FP", cpus=2 if scenario == "mon_multicore" else 1,
+        k = tt.Kernel(2, 1, "EDF" if scenario.startswith(("cbs", "tbs")) else "FP",
+                      cpus=2 if scenario == "mon_multicore" else 1,
                       context_switch=0.0001 if scenario == "mon_pi_cs" else 0.0,
                       compat_truetime2=True)
         build_phase2(k, scenario, style == "generator")
@@ -464,14 +501,16 @@ def build(scenario, style="classic"):
 
 
 def load(scenario):
-    rows, logs = [], {}
+    rows, logs, cbs = [], {}, {}
     for line in (GOLDEN / f"{scenario}.csv").read_text().splitlines()[1:]:
         cols = line.split(",")
         if line.startswith("#log"):
             logs[(cols[1], int(cols[2]))] = [float(c) for c in cols[3:]]
+        elif line.startswith("#cbs"):
+            cbs[cols[1]] = [int(c) for c in cols[2:]]
         else:
             rows.append(cols)
-    return rows, logs
+    return rows, logs, cbs
 
 
 SCENARIOS = ["servo1", "servo1cs", "servo3", "servo4", "three_dm", "three_edf", "three_edf_kill",
@@ -480,7 +519,7 @@ SCENARIOS = ["servo1", "servo1cs", "servo3", "servo4", "three_dm", "three_edf", 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_golden(scenario):
-    rows, logs = load(scenario)
+    rows, logs, cbs = load(scenario)
     k, sim = build(scenario)
     res = sim.run(2.0, log_interval=0)
     ev = res.kernel_events["kernel"]
@@ -494,12 +533,14 @@ def test_golden(scenario):
         assert row[-1] == " ".join(f"{v:g}" for v in e.schedule), f"event {i} t={e.time}"
     for (task, lt), want in logs.items():
         assert k.log_values(task, lt) == want, f"log {task} {lt}"
+    for name, want in cbs.items():
+        assert [k.get_cbs_periods(name), k.get_cbs_overruns(name)] == want, f"CBS {name}"
 
 
 @pytest.mark.parametrize("scenario", ["servo1", "servo1cs", "servo3", "three_dm", "three_edf"] + PHASE2)
 def test_golden_generator_style(scenario):
     """Generator-style code functions give the identical schedule."""
-    rows, _ = load(scenario)
+    rows, _, _ = load(scenario)
     k, sim = build(scenario, style="generator")
     ev = sim.run(2.0, log_interval=0).kernel_events["kernel"]
     assert [float(r[0]) for r in rows] == [e.time for e in ev]

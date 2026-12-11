@@ -39,6 +39,10 @@ Channels and CPU numbers are 1-based, as in TrueTime.
 | `ttWait` / `ttNotify` / `ttNotifyAll` | `k.wait(event)` / `k.notify(event)` / `k.notify_all(event)` |
 | `ttCreateSemaphore(name, init[, max])` / `ttTake` / `ttGive` | `k.create_semaphore(name, initval=0, maxval=None)` / `k.take(name)` / `k.give(name)` |
 | `ttFetch` / `ttPost` / `ttRetrieve` | `k.fetch(mailbox)` / `k.post(mailbox, msg)` / `k.retrieve(mailbox)` (any Python object) |
+| `ttCreateCBS(name, Qs, Ts[, type])` / `ttAttachCBS(task, cbs)` | `k.create_cbs(name, budget, period, hard=False)` / `k.attach_cbs(task, cbs)` |
+| `ttSetCBSParameters` / `ttGetCBSBudget` / `ttGetCBSPeriod` | `k.set_cbs_parameters(cbs, budget, period)` / `k.get_cbs_budget(cbs)` / `k.get_cbs_period(cbs)` |
+| `ttGetCBSPeriods` / `ttGetCBSOverruns` | `k.get_cbs_periods(cbs)` / `k.get_cbs_overruns(cbs)` |
+| `ttCreateTBS(name, Us)` / `ttAttachTBS(task, tbs)` | `k.create_tbs(name, utilization)` / `k.attach_tbs(task, tbs)` (set the task's WCET first) |
 
 ## Blocking primitives
 
@@ -62,7 +66,7 @@ Blocking primitives can only be called from tasks. `notify`, `notify_all`, `give
 
 ## Not yet available (see ROADMAP)
 
-- CBS and TBS servers, time-triggered dispatch and slot shifting
+- Time-triggered dispatch and slot shifting
 - Custom hooks
 - `ttCallBlockSystem` (call any Python function instead)
 - Network blocks, wireless, battery and clock drift

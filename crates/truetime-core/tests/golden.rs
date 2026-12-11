@@ -179,6 +179,27 @@ fn create_logs(k: &mut Kernel, task: &str) {
     k.create_log(task, LogType::StartLatency, 2000);
 }
 
+/// A PID controller whose every third job takes 3 ms instead of 2 ms.
+fn var_pid_code(mut d: Pid) -> CodeFn {
+    let mut job = 0;
+    Box::new(move |k: &mut Kernel, seg| match seg {
+        1 => {
+            let (r, y) = (k.analog_in(d.r_chan), k.analog_in(d.y_chan));
+            d.calc(r, y);
+            job += 1;
+            if job % 3 == 0 {
+                0.003
+            } else {
+                0.002
+            }
+        }
+        _ => {
+            k.analog_out(d.u_chan, d.u);
+            FINISHED
+        }
+    })
+}
+
 /// Shared state of mon_event, protected by monitor "buf".
 struct Buf {
     count: i32,
@@ -522,6 +543,40 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
             k.set_priority(2.0, Some("reporter"));
             k.create_job("reporter");
         }
+        "cbs_soft" | "cbs_hard" => {
+            // examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
+            // plus a PID controller in a fourth server that sometimes overruns its budget
+            let names = ["waste1", "waste2", "waste3", "waste4", "waste5"];
+            let periods = [0.006, 0.012, 0.006, 0.012, 0.024];
+            let servers = ["part1", "part1", "part2", "part2", "part3"];
+            for i in 0..5 {
+                k.create_periodic_task(names[i], 0.0, periods[i], busy(0.001));
+            }
+            for s in ["part1", "part2", "part3"] {
+                k.create_cbs(s, 0.002, 0.006, false);
+            }
+            for i in 0..5 {
+                k.attach_cbs(names[i], servers[i]);
+            }
+            k.create_periodic_task("ctrl", 0.0, 0.006, var_pid_code(Pid::new(0.006, 2, 1)));
+            k.create_cbs("part4", 0.0025, 0.006, scenario == "cbs_hard");
+            k.attach_cbs("ctrl", "part4");
+            create_logs(k, "ctrl");
+        }
+        "tbs" => {
+            // Two periodic jobs served by a total bandwidth server next to a PID loop
+            k.create_periodic_task("ctrl", 0.0, 0.006, pid_code1(Pid::new(0.006, 2, 1)));
+            k.create_tbs("server", 0.4);
+            k.create_periodic_task("aper1", 0.001, 0.0035, busy(0.0008));
+            k.set_wcet(0.0008, Some("aper1"));
+            k.attach_tbs("aper1", "server");
+            k.create_periodic_task("aper2", 0.0005, 0.005, busy(0.0006));
+            k.set_wcet(0.0006, Some("aper2"));
+            k.attach_tbs("aper2", "server");
+            for t in ["ctrl", "aper1", "aper2"] {
+                create_logs(k, t);
+            }
+        }
         _ => panic!("unknown scenario {scenario}"),
     }
 }
@@ -529,7 +584,12 @@ fn build_phase2(k: &mut Kernel, scenario: &str) {
 fn build(scenario: &str, compat: bool) -> (Kernel, usize) {
     if !scenario.starts_with("three_") && !scenario.starts_with("servo") {
         let cpus = if scenario == "mon_multicore" { 2 } else { 1 };
-        let mut k = Kernel::with_cpus(2, 1, Policy::FixedPriority, cpus);
+        let policy = if scenario.starts_with("cbs_") || scenario == "tbs" {
+            Policy::EarliestDeadlineFirst
+        } else {
+            Policy::FixedPriority
+        };
+        let mut k = Kernel::with_cpus(2, 1, policy, cpus);
         k.set_compat_truetime2(compat);
         build_phase2(&mut k, scenario);
         assert!(!k.has_error(), "init error: {:?}", k.take_error());
@@ -730,6 +790,14 @@ fn run_and_compare(scenario: &str) {
             );
         }
     }
+
+    // CBS counters
+    for line in golden.lines().filter(|l| l.starts_with("#cbs")) {
+        let cols: Vec<&str> = line.split(',').collect();
+        let want: Vec<i32> = cols[2..].iter().map(|c| c.parse().unwrap()).collect();
+        let got = vec![k.get_cbs_periods(cols[1]), k.get_cbs_overruns(cols[1])];
+        assert_eq!(want, got, "{scenario}: CBS {} periods, overruns", cols[1]);
+    }
 }
 
 #[test]
@@ -802,4 +870,18 @@ fn golden_semaphores() {
 #[test]
 fn golden_blocking_mailboxes() {
     run_and_compare("mbox");
+}
+
+// Phase 2: CBS and TBS servers
+#[test]
+fn golden_cbs_soft() {
+    run_and_compare("cbs_soft");
+}
+#[test]
+fn golden_cbs_hard() {
+    run_and_compare("cbs_hard");
+}
+#[test]
+fn golden_tbs() {
+    run_and_compare("tbs");
 }

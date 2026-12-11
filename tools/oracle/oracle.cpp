@@ -251,6 +251,18 @@ double mb_logger_code(int seg, void *) {
   }
 }
 
+// CBS/TBS: a PID controller whose every third job takes 3 ms instead of 2 ms
+struct VarData { TaskData *pid; int job; };
+double var_pid_code(int seg, void *data) {
+  VarData *d = (VarData *)data;
+  switch (seg) {
+  case 1:
+    pidcalc(d->pid, ttAnalogIn(d->pid->rChan), ttAnalogIn(d->pid->yChan));
+    return (d->job++ % 3 == 2) ? 0.003 : 0.002;
+  default: ttAnalogOut(d->pid->uChan, d->pid->u); return FINISHED;
+  }
+}
+
 static void createLogs(const char *task) {
   ttCreateLog(task, 1, "resp", 2000);
   ttCreateLog(task, 2, "rel", 2000);
@@ -343,6 +355,36 @@ static bool initPhase2() {
     ttCreateTask("reporter", 0.004, mb_reporter_code, new int(0));
     ttSetPriority(2, "reporter");
     ttCreateJob("reporter");
+  } else if (scenario == "cbs_soft" || scenario == "cbs_hard") {
+    // examples/advanced_demos/hierarchical_sched/Compositional_Hierarchical_Scheduling,
+    // plus a PID controller in a fourth server that sometimes overruns its budget
+    ttInitKernel(prioEDF);
+    const char *names[] = {"waste1", "waste2", "waste3", "waste4", "waste5"};
+    const double periods[] = {0.006, 0.012, 0.006, 0.012, 0.024};
+    const char *servers[] = {"part1", "part1", "part2", "part2", "part3"};
+    for (int i = 0; i < 5; i++) ttCreatePeriodicTask(names[i], 0.0, periods[i], busy_code, new double(0.001));
+    ttCreateCBS("part1", 0.002, 0.006);
+    ttCreateCBS("part2", 0.002, 0.006);
+    ttCreateCBS("part3", 0.002, 0.006);
+    for (int i = 0; i < 5; i++) ttAttachCBS(names[i], servers[i]);
+    ttCreatePeriodicTask("ctrl", 0.0, 0.006, var_pid_code, new VarData{newData(0.006, 2, 1), 0});
+    ttCreateCBS("part4", 0.0025, 0.006, scenario == "cbs_hard" ? 1 : 0);
+    ttAttachCBS("ctrl", "part4");
+    createLogs("ctrl");
+  } else if (scenario == "tbs") {
+    // Two periodic jobs served by a total bandwidth server next to a PID loop
+    ttInitKernel(prioEDF);
+    ttCreatePeriodicTask("ctrl", 0.0, 0.006, pid_code1, newData(0.006, 2, 1));
+    ttCreateTBS("server", 0.4);
+    ttCreatePeriodicTask("aper1", 0.001, 0.0035, busy_code, new double(0.0008));
+    ttSetWCET(0.0008, "aper1");
+    ttAttachTBS("aper1", "server");
+    ttCreatePeriodicTask("aper2", 0.0005, 0.005, busy_code, new double(0.0006));
+    ttSetWCET(0.0006, "aper2");
+    ttAttachTBS("aper2", "server");
+    createLogs("ctrl");
+    createLogs("aper1");
+    createLogs("aper2");
   } else {
     return false;
   }
@@ -505,6 +547,11 @@ int main(int argc, char **argv) {
       for (int n = 0; n < log->entries; n++) printf(",%.17g", log->vals[n]);
       printf("\n");
     }
+  }
+  // CBS counters: periods, overruns
+  for (DataNode *dn = (DataNode *)rtsys->cbsList->getFirst(); dn; dn = (DataNode *)dn->getNext()) {
+    CBS *cbs = (CBS *)dn->data;
+    printf("#cbs,%s,%d,%d\n", cbs->name, ttGetCBSPeriods(cbs->name), ttGetCBSOverruns(cbs->name));
   }
   return 0;
 }

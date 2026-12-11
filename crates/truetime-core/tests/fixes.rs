@@ -343,3 +343,86 @@ fn priority_inheritance_across_cores() {
         assert!((resumed - want).abs() < 1e-9, "compat={compat}: {resumed}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Phase 2: CBS and TBS servers
+// ---------------------------------------------------------------------
+
+#[test]
+fn throttled_hard_cbs_task_sleeps() {
+    for compat in [false, true] {
+        let mut k = Kernel::new(0, 0, Policy::EarliestDeadlineFirst);
+        k.set_compat_truetime2(compat);
+        k.create_periodic_task("t", 0.0, 0.010, work(0.003));
+        k.create_cbs("server", 0.001, 0.010, true);
+        k.attach_cbs("t", "server");
+        let t = proc_index(&k, "t");
+        k.run(0.0).unwrap();
+        k.run(0.001).unwrap(); // budget exhausted: t sleeps until 0.010
+                               // Original: the throttled task stays READY while it sleeps.
+        let want = if compat {
+            TaskState::Ready
+        } else {
+            TaskState::Sleeping
+        };
+        assert_eq!(k.procs()[t].state, want, "compat={compat}");
+        run(&mut k, 0.05);
+        // one overload per period, ended at 0.01, 0.02, ..., 0.05
+        assert_eq!(k.get_cbs_overruns("server"), 5);
+    }
+}
+
+#[test]
+fn tbs_deadline_is_assigned_once_per_job() {
+    for compat in [false, true] {
+        let mut k = Kernel::new(0, 0, Policy::EarliestDeadlineFirst);
+        k.set_compat_truetime2(compat);
+        k.create_tbs("server", 0.5);
+        for (name, c) in [("a", 0.002), ("b", 0.001)] {
+            k.create_task(name, 1.0, work(c));
+            k.set_wcet(c, Some(name));
+            k.attach_tbs(name, "server");
+        }
+        k.create_job("a");
+        k.create_job_at("b", 0.001);
+        k.run(0.0).unwrap();
+        assert_eq!(k.get_abs_deadline_of("a"), 0.004); // 0 + 0.002/0.5
+        k.run(0.001).unwrap(); // b arrives while a is still running
+        assert_eq!(
+            k.get_abs_deadline_of("b"),
+            if compat { 0.010 } else { 0.006 }
+        );
+        // Original: a's deadline is pushed back as well, to 0.004 + 0.002/0.5.
+        assert_eq!(
+            k.get_abs_deadline_of("a"),
+            if compat { 0.008 } else { 0.004 }
+        );
+    }
+}
+
+#[test]
+fn tbs_handler_runs_on_the_server_core() {
+    for compat in [false, true] {
+        let mut k = Kernel::with_cpus(0, 0, Policy::EarliestDeadlineFirst, 2);
+        k.set_compat_truetime2(compat);
+        // A non-preemptible task on core 2, and a TBS job with an earlier
+        // deadline (0.001 + 0.001/0.5) arriving there while it runs
+        k.create_periodic_task("np", 0.0, 0.02, work(0.004));
+        k.set_cpu_affinity("np", 2);
+        k.non_preemptible("np");
+        k.create_log("np", LogType::ResponseTime, 10);
+        k.create_tbs("server", 0.5);
+        k.create_task("srv", 1.0, work(0.001));
+        k.set_cpu_affinity("srv", 2);
+        k.set_wcet(0.001, Some("srv"));
+        k.attach_tbs("srv", "server");
+        k.create_job_at("srv", 0.001);
+        run(&mut k, 0.01);
+        let resp = k.log_values("np", LogType::ResponseTime).unwrap()[0];
+        // Original: the TBS handler always runs on core 1. It re-sorts core 2's
+        // ready queue while checking core 1's running task for
+        // non-preemptibility, so "srv" preempts "np".
+        let want = if compat { 0.005 } else { 0.004 };
+        assert!((resp - want).abs() < 1e-9, "compat={compat}: {resp}");
+    }
+}

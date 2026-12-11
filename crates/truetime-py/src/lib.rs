@@ -478,6 +478,49 @@ impl KernelCore {
         self.check()
     }
 
+    // ---------------- CBS and TBS servers ----------------
+
+    /// A constant bandwidth server: `budget` seconds per `period`. A hard
+    /// server suspends its tasks when the budget is exhausted.
+    #[pyo3(signature = (name, budget, period, hard=false))]
+    fn create_cbs(&self, name: &str, budget: f64, period: f64, hard: bool) -> PyResult<()> {
+        self.k().create_cbs(name, budget, period, hard);
+        self.check()
+    }
+    fn attach_cbs(&self, task: &str, cbs: &str) -> PyResult<()> {
+        self.k().attach_cbs(task, cbs);
+        self.check()
+    }
+    fn set_cbs_parameters(&self, cbs: &str, budget: f64, period: f64) -> PyResult<()> {
+        self.k().set_cbs_parameters(cbs, budget, period);
+        self.check()
+    }
+    fn get_cbs_budget(&self, cbs: &str) -> PyResult<f64> {
+        let v = self.k().get_cbs_budget(cbs);
+        self.check().map(|_| v)
+    }
+    fn get_cbs_period(&self, cbs: &str) -> PyResult<f64> {
+        let v = self.k().get_cbs_period(cbs);
+        self.check().map(|_| v)
+    }
+    fn get_cbs_periods(&self, cbs: &str) -> PyResult<i32> {
+        let v = self.k().get_cbs_periods(cbs);
+        self.check().map(|_| v)
+    }
+    fn get_cbs_overruns(&self, cbs: &str) -> PyResult<i32> {
+        let v = self.k().get_cbs_overruns(cbs);
+        self.check().map(|_| v)
+    }
+    /// A total bandwidth server with the given utilization.
+    fn create_tbs(&self, name: &str, utilization: f64) -> PyResult<()> {
+        self.k().create_tbs(name, utilization);
+        self.check()
+    }
+    fn attach_tbs(&self, task: &str, tbs: &str) -> PyResult<()> {
+        self.k().attach_tbs(task, tbs);
+        self.check()
+    }
+
     fn get_invoker(&self) -> Option<String> {
         self.k().get_invoker().map(|s| s.to_string())
     }

@@ -72,6 +72,42 @@ enum ListId {
     ReaderQ(usize),
     /// Tasks blocked in `post` on a mailbox (FIFO).
     WriterQ(usize),
+    /// Scratch queue for re-sorting a ready queue (sorted by priority).
+    TmpQ,
+}
+
+/// Which implementation a task hook uses (`ttAttachCBS`, `ttAttachTBS`
+/// and `ttAttachHook` replace the default kernel hooks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookImpl {
+    Default,
+    Cbs,
+    Tbs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hooks {
+    arrival: HookImpl,
+    release: HookImpl,
+    start: HookImpl,
+    suspend: HookImpl,
+    resume: HookImpl,
+    finish: HookImpl,
+    runkernel: HookImpl,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Hooks {
+            arrival: HookImpl::Default,
+            release: HookImpl::Default,
+            start: HookImpl::Default,
+            suspend: HookImpl::Default,
+            resume: HookImpl::Default,
+            finish: HookImpl::Default,
+            runkernel: HookImpl::Default,
+        }
+    }
 }
 
 struct Invocation {
@@ -99,6 +135,9 @@ pub struct UserTask {
     logs: [Option<Log>; 4],
     exec_log_start: f64,
     exec_log_acc: f64,
+    cbs: Option<usize>,
+    tbs: Option<usize>,
+    hooks: Hooks,
 }
 
 /// Interrupt-handler specific state.
@@ -223,6 +262,33 @@ struct Semaphore {
     waiting_q: Vec<Node>,
 }
 
+/// A constant bandwidth server (cbs.h).
+struct Cbs {
+    name: String,
+    hard: bool,
+    qs: f64,
+    ts: f64,
+    ds: f64,
+    cs: f64,
+    nbr_jobs: i32,
+    overloaded: bool,
+    cbs_timer: usize,
+    overload_timer: Option<usize>,
+    overload_end_time: f64,
+    nbr_periods: i32,
+    nbr_overruns: i32,
+    affinity: Option<usize>,
+}
+
+/// A total bandwidth server (tbs.h).
+struct Tbs {
+    name: String,
+    us: f64,
+    last_deadline: f64,
+    affinity: Option<usize>,
+    tbs_timer: usize,
+}
+
 /// One schedule-trace entry: at `time`, process `proc` entered `state`.
 #[derive(Clone, Debug)]
 pub struct TraceEvent {
@@ -260,6 +326,9 @@ pub struct Kernel {
     monitors: Vec<Monitor>,
     events: Vec<Event>,
     semaphores: Vec<Semaphore>,
+    cbss: Vec<Cbs>,
+    tbss: Vec<Tbs>,
+    tmp_q: Vec<Node>,
 
     context_switch_time: f64,
     context_sim_time: f64,
@@ -316,6 +385,9 @@ impl Kernel {
             monitors: Vec::new(),
             events: Vec::new(),
             semaphores: Vec::new(),
+            cbss: Vec::new(),
+            tbss: Vec::new(),
+            tmp_q: Vec::new(),
             context_switch_time: 0.0,
             context_sim_time: 0.0,
             kernel_handler: None,
@@ -705,6 +777,7 @@ impl Kernel {
             ListId::SemaphoreQ(i) => &mut self.semaphores[i].waiting_q,
             ListId::ReaderQ(i) => &mut self.mailboxes[i].reader_q,
             ListId::WriterQ(i) => &mut self.mailboxes[i].writer_q,
+            ListId::TmpQ => &mut self.tmp_q,
         }
     }
 
@@ -717,6 +790,7 @@ impl Kernel {
             ListId::SemaphoreQ(i) => &self.semaphores[i].waiting_q,
             ListId::ReaderQ(i) => &self.mailboxes[i].reader_q,
             ListId::WriterQ(i) => &self.mailboxes[i].writer_q,
+            ListId::TmpQ => &self.tmp_q,
         }
     }
 
@@ -787,7 +861,11 @@ impl Kernel {
         match &self.policy {
             Policy::FixedPriority => u.priority,
             Policy::DeadlineMonotonic => u.deadline,
-            Policy::EarliestDeadlineFirst => u.abs_deadline,
+            // A task served by a CBS inherits the deadline of the server
+            Policy::EarliestDeadlineFirst => match u.cbs {
+                Some(c) => self.cbss[c].ds,
+                None => u.abs_deadline,
+            },
             Policy::Custom(f) => f(u),
         }
     }
@@ -871,17 +949,64 @@ impl Kernel {
         }
     }
 
+    fn hooks(&self, p: usize) -> Hooks {
+        self.procs[p].user().unwrap().hooks
+    }
+
     fn hook_runkernel(&mut self, p: usize, duration: f64) {
+        match self.hooks(p).runkernel {
+            HookImpl::Cbs => self.cbs_runkernel(p, duration),
+            _ => self.default_runkernel(p, duration),
+        }
+    }
+    fn hook_arrival(&mut self, p: usize) {
+        match self.hooks(p).arrival {
+            HookImpl::Cbs => self.cbs_arrival(p),
+            HookImpl::Tbs => self.tbs_arrival(p),
+            HookImpl::Default => self.default_arrival(p),
+        }
+    }
+    fn hook_release(&mut self, p: usize) {
+        match self.hooks(p).release {
+            HookImpl::Default | HookImpl::Cbs | HookImpl::Tbs => self.default_release(p),
+        }
+    }
+    fn hook_start(&mut self, p: usize) {
+        match self.hooks(p).start {
+            HookImpl::Cbs => self.cbs_start(p),
+            _ => self.default_start(p),
+        }
+    }
+    fn hook_suspend(&mut self, p: usize) {
+        match self.hooks(p).suspend {
+            HookImpl::Cbs => self.cbs_suspend(p),
+            _ => self.default_suspend(p),
+        }
+    }
+    fn hook_resume(&mut self, p: usize) {
+        match self.hooks(p).resume {
+            HookImpl::Cbs => self.cbs_resume(p),
+            _ => self.default_resume(p),
+        }
+    }
+    fn hook_finish(&mut self, p: usize) {
+        match self.hooks(p).finish {
+            HookImpl::Cbs => self.cbs_finish(p),
+            _ => self.default_finish(p),
+        }
+    }
+
+    fn default_runkernel(&mut self, p: usize, duration: f64) {
         self.procs[p].user_mut().unwrap().budget -= duration;
     }
 
-    fn hook_arrival(&mut self, p: usize) {
+    fn default_arrival(&mut self, p: usize) {
         self.with_log(p, LogType::ResponseTime, |l, t| l.start(t));
         self.with_log(p, LogType::ReleaseLatency, |l, t| l.start(t));
         self.with_log(p, LogType::StartLatency, |l, t| l.start(t));
     }
 
-    fn hook_release(&mut self, p: usize) {
+    fn default_release(&mut self, p: usize) {
         let u = self.procs[p].user_mut().unwrap();
         u.abs_deadline = u.arrival + u.deadline;
         u.budget = u.wcet;
@@ -894,7 +1019,7 @@ impl Kernel {
         self.with_log(p, LogType::ReleaseLatency, |l, t| l.stop(t));
     }
 
-    fn hook_start(&mut self, p: usize) {
+    fn default_start(&mut self, p: usize) {
         let now = self.time;
         let u = self.procs[p].user_mut().unwrap();
         let (wt, budget) = (u.wcet_timer, u.budget);
@@ -918,7 +1043,7 @@ impl Kernel {
         }
     }
 
-    fn hook_suspend(&mut self, p: usize) {
+    fn default_suspend(&mut self, p: usize) {
         let now = self.time;
         let u = self.procs[p].user_mut().unwrap();
         u.exec_log_acc += now - u.exec_log_start;
@@ -932,7 +1057,7 @@ impl Kernel {
         }
     }
 
-    fn hook_resume(&mut self, p: usize) {
+    fn default_resume(&mut self, p: usize) {
         let now = self.time;
         let u = self.procs[p].user_mut().unwrap();
         u.exec_log_start = now;
@@ -945,7 +1070,7 @@ impl Kernel {
         }
     }
 
-    fn hook_finish(&mut self, p: usize) {
+    fn default_finish(&mut self, p: usize) {
         let now = self.time;
         let cs = self.context_switch_time;
         let u = self.procs[p].user_mut().unwrap();
@@ -960,6 +1085,211 @@ impl Kernel {
         self.invoke_context_switch();
         self.with_log(p, LogType::ResponseTime, |l, t| l.stop(t));
         self.with_log(p, LogType::ExecTime, |l, _| l.write(exectime));
+    }
+
+    // ------------------------------------------------------------------
+    // CBS and TBS hooks (cbshooks.cpp, tbshooks.cpp)
+    // ------------------------------------------------------------------
+
+    fn cbs_of(&self, p: usize) -> usize {
+        self.procs[p].user().unwrap().cbs.unwrap()
+    }
+
+    /// Put a task to sleep until `time` (CBS throttling).
+    fn cbs_throttle(&mut self, p: usize, time: f64) {
+        self.procs[p].user_mut().unwrap().release = time;
+        self.move_to_list(Node::Proc(p), ListId::TimeQ);
+        if !self.compat_tt2 {
+            // FIX: TrueTime 2.0 leaves a throttled task in state READY (or
+            // RUNNING) while it sleeps in the time queue, so the schedule
+            // shows it as ready.
+            self.procs[p].state = TaskState::Sleeping;
+        }
+    }
+
+    fn cbs_runkernel(&mut self, p: usize, duration: f64) {
+        self.default_runkernel(p, duration);
+        let c = self.cbs_of(p);
+        self.cbss[c].cs -= duration;
+    }
+
+    fn cbs_arrival(&mut self, p: usize) {
+        self.default_arrival(p);
+        let now = self.time;
+        let c = self.cbs_of(p);
+        let cbs = &mut self.cbss[c];
+        // Is the server idle?
+        if cbs.nbr_jobs == 0 {
+            // "Reset" the server if c_s >= (d_s - r)*U_s
+            if cbs.cs * cbs.ts >= (cbs.ds - now) * cbs.qs {
+                cbs.ds = now + cbs.ts;
+                cbs.cs = cbs.qs;
+                cbs.nbr_periods += 1;
+            }
+        }
+        cbs.nbr_jobs += 1;
+    }
+
+    fn cbs_start(&mut self, p: usize) {
+        let c = self.cbs_of(p);
+        if self.cbss[c].hard && self.cbss[c].overloaded {
+            // The CBS is overloaded, so the task cannot start: undo the
+            // start and put the task to sleep
+            self.procs[p].segment = 0;
+            let t = self.cbss[c].overload_end_time;
+            self.cbs_throttle(p, t);
+        } else {
+            self.default_start(p);
+            let tm = self.cbss[c].cbs_timer;
+            self.timers[tm].time = self.time + self.cbss[c].cs;
+            self.move_to_list(Node::Timer(tm), ListId::TimeQ);
+        }
+    }
+
+    fn cbs_suspend(&mut self, p: usize) {
+        self.default_suspend(p);
+        let tm = self.cbss[self.cbs_of(p)].cbs_timer;
+        self.remove(Node::Timer(tm));
+    }
+
+    fn cbs_resume(&mut self, p: usize) {
+        let c = self.cbs_of(p);
+        if self.cbss[c].hard && self.cbss[c].overloaded {
+            let t = self.cbss[c].overload_end_time;
+            self.cbs_throttle(p, t);
+        } else {
+            self.default_resume(p);
+            let now = self.time;
+            let cbs = &mut self.cbss[c];
+            // Check the validity of the CBS deadline and update it if necessary
+            if now >= cbs.ds {
+                cbs.ds = now + cbs.ts;
+                cbs.cs = cbs.qs;
+                cbs.nbr_periods += 1;
+            }
+            let (tm, cs) = (cbs.cbs_timer, cbs.cs);
+            self.timers[tm].time = now + cs;
+            self.move_to_list(Node::Timer(tm), ListId::TimeQ);
+        }
+    }
+
+    fn cbs_finish(&mut self, p: usize) {
+        self.default_finish(p);
+        let c = self.cbs_of(p);
+        let tm = self.cbss[c].cbs_timer;
+        self.remove(Node::Timer(tm));
+        self.cbss[c].nbr_jobs -= 1;
+    }
+
+    fn tbs_arrival(&mut self, p: usize) {
+        self.default_arrival(p);
+        // The TBS handler assigns the deadline once the job is in the ready queue
+        let tm = self.tbss[self.procs[p].user().unwrap().tbs.unwrap()].tbs_timer;
+        self.timers[tm].time = self.time;
+        self.move_to_list(Node::Timer(tm), ListId::TimeQ);
+    }
+
+    /// Re-sort the tasks in a ready queue that satisfy `pred` (via tmpQ).
+    fn resort_ready_q(&mut self, cpu: usize, pred: impl Fn(&UserTask) -> bool) {
+        for n in self.ready_qs[cpu].clone() {
+            if self.procs[self.proc_of(n)].user().is_some_and(&pred) {
+                self.move_to_list(n, ListId::TmpQ);
+            }
+        }
+        for n in self.tmp_q.clone() {
+            self.move_to_list(n, ListId::ReadyQ(cpu));
+        }
+    }
+
+    /// CBS budget handler, invoked when the server budget is exhausted.
+    fn cbs_budget_code(&mut self, c: usize) -> f64 {
+        let aff = self.cbss[c].affinity.unwrap_or(0);
+        if !self.cbss[c].hard {
+            // Soft CBS: postpone the deadline and recharge the budget. This
+            // changes the priority of all tasks of the server.
+            let cbs = &mut self.cbss[c];
+            cbs.ds += cbs.ts;
+            cbs.cs = cbs.qs;
+            cbs.nbr_overruns += 1;
+            self.resort_ready_q(aff, |u| u.cbs == Some(c));
+        } else {
+            // Hard CBS: post the overload timer, and put all tasks of the
+            // server to sleep until the server deadline
+            let cbs = &mut self.cbss[c];
+            cbs.overloaded = true;
+            cbs.overload_end_time = cbs.ds;
+            let (tm, ds) = (cbs.overload_timer.unwrap(), cbs.ds);
+            self.timers[tm].time = ds;
+            self.move_to_list(Node::Timer(tm), ListId::TimeQ);
+            for n in self.ready_qs[aff].clone() {
+                let p = self.proc_of(n);
+                if self.procs[p].user().is_some_and(|u| u.cbs == Some(c)) {
+                    self.cbs_throttle(p, ds);
+                }
+            }
+            let cbs = &mut self.cbss[c];
+            cbs.ds += cbs.ts;
+            cbs.nbr_periods += 1;
+        }
+        FINISHED
+    }
+
+    /// Hard CBS overload reset handler.
+    fn cbs_overload_reset_code(&mut self, c: usize) -> f64 {
+        let cbs = &mut self.cbss[c];
+        cbs.cs = cbs.qs;
+        cbs.overloaded = false;
+        cbs.nbr_overruns += 1;
+        FINISHED
+    }
+
+    /// TBS handler, invoked when a job of the server arrives: assigns
+    /// deadlines to newly released jobs and re-sorts the ready queue.
+    fn tbs_code(&mut self, b: usize) -> f64 {
+        let aff = self.tbss[b].affinity.unwrap_or(0);
+        let now = self.time;
+        // `0.00000000001f` in the original
+        let eps = 1e-11_f32 as f64;
+        for n in self.ready_qs[aff].clone() {
+            let p = self.proc_of(n);
+            let Some(u) = self.procs[p].user() else {
+                continue;
+            };
+            // FIX: TrueTime 2.0 tests `release - now <= eps`, which also holds
+            // for every job of the server released earlier and still in the
+            // ready queue. Those jobs get a new, later deadline each time
+            // another job arrives. Only jobs released now get a deadline.
+            let released_now = if self.compat_tt2 {
+                u.release - now <= eps
+            } else {
+                (u.release - now).abs() <= eps
+            };
+            if u.tbs == Some(b) && released_now {
+                let tbs = &self.tbss[b];
+                let d = tbs.last_deadline.max(now) + u.wcet / tbs.us;
+                self.procs[p].user_mut().unwrap().abs_deadline = d;
+                self.tbss[b].last_deadline = d;
+            }
+        }
+        self.resort_ready_q(aff, |u| u.tbs == Some(b));
+        FINISHED
+    }
+
+    /// A hidden, non-preemptible kernel handler (CBS and TBS servers).
+    fn add_server_handler(&mut self, name: &str, code: CodeFn) -> usize {
+        let mut p = Proc::new(
+            name,
+            Some(code),
+            ProcKind::Handler(Handler {
+                priority: -1000.0,
+                display: false,
+                invoker: String::new(),
+                timestamp: 0.0,
+            }),
+        );
+        p.nonpreemptible = true;
+        self.procs.push(p);
+        self.procs.len() - 1
     }
 
     // ------------------------------------------------------------------
@@ -992,6 +1322,19 @@ impl Kernel {
     }
     fn find_semaphore(&self, name: &str) -> Option<usize> {
         self.semaphores.iter().position(|s| s.name == name)
+    }
+    fn find_cbs(&self, name: &str) -> Option<usize> {
+        self.cbss.iter().position(|c| c.name == name)
+    }
+    fn find_tbs(&self, name: &str) -> Option<usize> {
+        self.tbss.iter().position(|b| b.name == name)
+    }
+    fn cbs_or_fail(&mut self, name: &str, what: &str) -> Option<usize> {
+        let c = self.find_cbs(name);
+        if c.is_none() {
+            fail!(self, "{what}: Non-existent CBS '{name}'");
+        }
+        c
     }
     fn running_user_task(&mut self, what: &str) -> Option<usize> {
         match self.running {
@@ -1079,6 +1422,9 @@ impl Kernel {
             logs: [None, None, None, None],
             exec_log_start: 0.0,
             exec_log_acc: 0.0,
+            cbs: None,
+            tbs: None,
+            hooks: Hooks::default(),
         };
         let idx = self.procs.len();
         self.procs
@@ -1989,5 +2335,197 @@ impl Kernel {
             return;
         }
         self.procs[t].user_mut().unwrap().budget = budget;
+    }
+
+    // ------------------------------------------------------------------
+    // CBS and TBS servers
+    // ------------------------------------------------------------------
+
+    /// `ttCreateCBS(name, Qs, Ts, type)`: a constant bandwidth server with
+    /// budget `qs` per period `ts`. A soft server postpones its deadline when
+    /// the budget is exhausted; a hard server (`hard = true`) suspends its
+    /// tasks until the deadline. Use with EDF scheduling.
+    pub fn create_cbs(&mut self, name: &str, qs: f64, ts: f64, hard: bool) {
+        if name.is_empty() {
+            fail!(self, "ttCreateCBS: Name should be a non-empty string!");
+            return;
+        }
+        if self.find_cbs(name).is_some() {
+            fail!(self, "ttCreateCBS: Name of CBS not unique!");
+            return;
+        }
+        let c = self.cbss.len();
+        // Budget handler and timer
+        let h = self.add_server_handler(
+            "cbsoverrunhandler",
+            Box::new(move |k: &mut Kernel, _| k.cbs_budget_code(c)),
+        );
+        let cbs_timer = self.add_timer("cbsoverruntimer".into(), 0.0, h, -1.0, true);
+        // Overload reset handler and timer (hard CBS only)
+        let overload_timer = hard.then(|| {
+            let h = self.add_server_handler(
+                "cbsreactivationhandler",
+                Box::new(move |k: &mut Kernel, _| k.cbs_overload_reset_code(c)),
+            );
+            self.add_timer("cbsreactivationtimer".into(), 0.0, h, -1.0, true)
+        });
+        self.cbss.push(Cbs {
+            name: name.to_string(),
+            hard,
+            qs,
+            ts,
+            ds: 0.0,
+            cs: qs,
+            nbr_jobs: 0,
+            overloaded: false,
+            cbs_timer,
+            overload_timer,
+            overload_end_time: 0.0,
+            nbr_periods: 0,
+            nbr_overruns: 0,
+            affinity: None,
+        });
+    }
+
+    /// `ttAttachCBS`: serve `task` by the CBS `cbs`.
+    pub fn attach_cbs(&mut self, task: &str, cbs: &str) {
+        let Some(t) = self.task_or_fail(task, "ttAttachCBS") else {
+            return;
+        };
+        let Some(c) = self.cbs_or_fail(cbs, "ttAttachCBS") else {
+            return;
+        };
+        let aff = self.procs[t].affinity;
+        self.procs[t].user_mut().unwrap().cbs = Some(c);
+        match self.cbss[c].affinity {
+            Some(a) if a != aff => {
+                fail!(
+                    self,
+                    "ttAttachCBS: CBS '{cbs}' already has affinity to core {a}"
+                );
+                return;
+            }
+            _ => {
+                self.cbss[c].affinity = Some(aff);
+                let mut timers = vec![self.cbss[c].cbs_timer];
+                timers.extend(self.cbss[c].overload_timer);
+                for tm in timers {
+                    let h = self.timers[tm].target;
+                    self.procs[h].affinity = aff;
+                }
+            }
+        }
+        let hooks = &mut self.procs[t].user_mut().unwrap().hooks;
+        hooks.arrival = HookImpl::Cbs;
+        hooks.start = HookImpl::Cbs;
+        hooks.suspend = HookImpl::Cbs;
+        hooks.resume = HookImpl::Cbs;
+        hooks.finish = HookImpl::Cbs;
+        hooks.runkernel = HookImpl::Cbs;
+    }
+
+    /// `ttSetCBSParameters`.
+    pub fn set_cbs_parameters(&mut self, cbs: &str, qs: f64, ts: f64) {
+        if let Some(c) = self.cbs_or_fail(cbs, "ttSetCBSParameters") {
+            self.cbss[c].qs = qs;
+            self.cbss[c].ts = ts;
+        }
+    }
+
+    /// `ttGetCBSBudget`: the budget Qs of the server.
+    pub fn get_cbs_budget(&mut self, cbs: &str) -> f64 {
+        self.cbs_or_fail(cbs, "ttGetCBSBudget")
+            .map(|c| self.cbss[c].qs)
+            .unwrap_or(0.0)
+    }
+
+    /// `ttGetCBSPeriod`: the period Ts of the server.
+    pub fn get_cbs_period(&mut self, cbs: &str) -> f64 {
+        self.cbs_or_fail(cbs, "ttGetCBSPeriod")
+            .map(|c| self.cbss[c].ts)
+            .unwrap_or(0.0)
+    }
+
+    /// `ttGetCBSPeriods`: number of server periods begun.
+    pub fn get_cbs_periods(&mut self, cbs: &str) -> i32 {
+        self.cbs_or_fail(cbs, "ttGetCBSPeriods")
+            .map(|c| self.cbss[c].nbr_periods)
+            .unwrap_or(0)
+    }
+
+    /// `ttGetCBSOverruns`: number of times the budget was exhausted.
+    pub fn get_cbs_overruns(&mut self, cbs: &str) -> i32 {
+        self.cbs_or_fail(cbs, "ttGetCBSOverruns")
+            .map(|c| self.cbss[c].nbr_overruns)
+            .unwrap_or(0)
+    }
+
+    /// `ttCreateTBS(name, Us)`: a total bandwidth server of utilization `us`.
+    pub fn create_tbs(&mut self, name: &str, us: f64) {
+        if name.is_empty() {
+            fail!(self, "ttCreateTBS: Name should be a non-empty string!");
+            return;
+        }
+        if self.find_tbs(name).is_some() {
+            fail!(self, "ttCreateTBS: Name of TBS not unique!");
+            return;
+        }
+        let b = self.tbss.len();
+        let h = self.add_server_handler(
+            "tbsoverrunhandler",
+            Box::new(move |k: &mut Kernel, _| k.tbs_code(b)),
+        );
+        let tbs_timer = self.add_timer("tbsoverruntimer".into(), 0.0, h, -1.0, true);
+        self.tbss.push(Tbs {
+            name: name.to_string(),
+            us,
+            last_deadline: 0.0,
+            affinity: None,
+            tbs_timer,
+        });
+    }
+
+    /// `ttAttachTBS`: serve `task` by the TBS `tbs`. Each job gets the
+    /// deadline max(previous deadline, arrival) + WCET / Us, so the task
+    /// needs a WCET (`set_wcet`).
+    pub fn attach_tbs(&mut self, task: &str, tbs: &str) {
+        let Some(t) = self.task_or_fail(task, "ttAttachTBS") else {
+            return;
+        };
+        let Some(b) = self.find_tbs(tbs) else {
+            fail!(self, "ttAttachTBS: Non-existent TBS '{tbs}'");
+            return;
+        };
+        let u = self.procs[t].user().unwrap();
+        if u.wcet == u.deadline {
+            // WCET not defined: it defaults to the deadline
+            fail!(
+                self,
+                "ttAttachTBS: Worst-case execution time for task {task} not specified"
+            );
+            return;
+        }
+        let aff = self.procs[t].affinity;
+        self.procs[t].user_mut().unwrap().tbs = Some(b);
+        match self.tbss[b].affinity {
+            Some(a) if a != aff => {
+                fail!(
+                    self,
+                    "ttAttachTBS: TBS '{tbs}' already has affinity to core {a}"
+                );
+                return;
+            }
+            _ => {
+                self.tbss[b].affinity = Some(aff);
+                if !self.compat_tt2 {
+                    // FIX: TrueTime 2.0 never sets the affinity of the TBS
+                    // handler, so it always runs on the first core and
+                    // preempts the task running there.
+                    let h = self.timers[self.tbss[b].tbs_timer].target;
+                    self.procs[h].affinity = aff;
+                }
+            }
+        }
+        self.procs[t].user_mut().unwrap().hooks.arrival = HookImpl::Tbs;
     }
 }

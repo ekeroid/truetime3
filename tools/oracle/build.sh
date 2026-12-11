@@ -18,7 +18,8 @@ ${CXX:-g++} -O2 -std=c++11 -w -I"$HERE/shim" -I"$BUILD" -I"$TRUETIME2_DIR/kernel
   "$HERE/oracle.cpp" -o "$BUILD/oracle"
 for s in servo1 servo1cs servo3 servo4 three_dm three_edf three_edf_kill three_edf_skip \
          three_nonpreempt three_multicore three_wcet \
-         mon_pi mon_pi_cs mon_multicore mon_event sem mbox; do
+         mon_pi mon_pi_cs mon_multicore mon_event sem mbox \
+         cbs_soft cbs_hard tbs; do
   "$BUILD/oracle" "$s" 2.0 > "$ROOT/golden/$s.csv"
   echo "golden/$s.csv"
 done

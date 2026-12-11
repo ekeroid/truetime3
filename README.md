@@ -72,6 +72,8 @@ maps every `tt*` primitive to its new name.
 - Counting and binary semaphores (`take`, `give`)
 - Blocking mailboxes (`fetch`, `post`, `retrieve`); `try_post` and `try_fetch` now wake
   blocked readers and writers
+- Constant bandwidth servers, soft and hard (`create_cbs`, `attach_cbs`), and total
+  bandwidth servers (`create_tbs`, `attach_tbs`), for EDF scheduling
 
 A blocking call ends the code segment, as in TrueTime: the task resumes with the next
 segment (or the next `yield`) once it is woken.
@@ -80,7 +82,7 @@ segment (or the next `yield`) once it is woken.
 
 `tools/oracle` compiles the **unmodified TrueTime 2.0 kernel sources** against a small MEX
 shim, so no MATLAB is needed. It runs the servo and threeservos examples, and servo
-loops built around the Phase 2 primitives, in 17 scenarios:
+loops built around the Phase 2 primitives, in 20 scenarios:
 
 - FP, DM and EDF scheduling
 - `sleep_until` loops
@@ -95,6 +97,9 @@ loops built around the Phase 2 primitives, in 17 scenarios:
   `mon_event`
 - a counting semaphore given by a timer handler, and a binary semaphore as a mutex: `sem`
 - blocking `fetch`/`post`/`retrieve`, woken by `try_post`/`try_fetch` from handlers: `mbox`
+- the compositional hierarchical scheduling demo (`examples/advanced_demos`) with soft and
+  hard CBS, plus a controller that overruns its server budget: `cbs_soft`, `cbs_hard`
+- two jobs served by a TBS next to a control loop: `tbs`
 
 It writes golden traces to `golden/`. The Rust tests (`cargo test`) require identical
 event times, schedules and task logs, down to the last bit. Control signals are also bit-exact on Linux; other platforms' `exp()` can differ in the last bit, so they are compared to within 1e-10. The
@@ -137,6 +142,21 @@ golden tests use that mode.
    but only re-sorts the ready queue of the *calling* CPU. A holder bound to another core
    keeps its old place in its own ready queue, so a medium-priority task there can still
    delay it. TrueTime 3 re-sorts the holder's own ready queue.
+7. **Hard CBS throttling leaves tasks READY.** When a hard CBS runs out of budget, its
+   tasks are moved to the time queue until the server deadline, but their state stays
+   READY, so the schedule shows them as ready while they are suspended. TrueTime 3 marks
+   them as sleeping.
+8. **TBS deadlines are reassigned.** The TBS handler gives a new deadline to every job of
+   the server in the ready queue whose release time is *not after* now
+   (`release - now <= 1e-11`, without an absolute value), not only to the job that just
+   arrived. Each arrival therefore pushes back the deadlines of the jobs still waiting, and
+   the server's last deadline grows too fast. TrueTime 3 only assigns a deadline to jobs
+   released now.
+9. **TBS handler on the wrong core.** `ttAttachTBS` never sets the affinity of the TBS
+   handler (`ttAttachCBS` does for the CBS handlers), so on a multicore kernel it always
+   runs on the first core. It re-sorts the server core's ready queue while checking the
+   first core's running task for non-preemptibility, so a non-preemptible task on the
+   server core can be preempted. TrueTime 3 runs the handler on the server's core.
 
 Some simplifications of TrueTime 2.0 are kept as they are, since they are design choices
 rather than defects: priority inheritance is not transitive; `exit_monitor` drops all
